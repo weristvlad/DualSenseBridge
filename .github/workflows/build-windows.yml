@@ -1,0 +1,43 @@
+name: Build Windows Driver (DualSenseBridge.exe)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests
+        run: cargo test -p dualsense-core -p dualsense-usbip -p dualsense-win
+
+      - name: Build DualSenseBridge.exe (release)
+        run: cargo build --release -p dualsense-win
+
+      - name: Run DualSenseBridge.exe --selftest
+        run: .\target\release\DualSenseBridge.exe --selftest
+
+      - name: Package portable dist archive
+        shell: pwsh
+        run: |
+          $dist = "dist\DualSenseBridge-Windows-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "target\release\DualSenseBridge.exe" "$dist\DualSenseBridge.exe"
+          Copy-Item "scripts\windows\setup-windows-deps.ps1" "$dist\setup-windows-deps.ps1"
+          Compress-Archive -Path "$dist\*" -DestinationPath "dist\DualSenseBridge-Windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualSenseBridge-Windows-x64
+          path: dist\DualSenseBridge-Windows-x64.zip

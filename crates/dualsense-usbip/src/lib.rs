@@ -1,0 +1,297 @@
+//! Cross-platform Virtual Composite USB DualSense (UAC 1.0 4ch Audio + USB HID) over USB/IP 1.1.1.
+//! Enables native PC game support (`libScePad` — Death Stranding 2, Spider-Man 2, Returnal, etc.)
+//! including Adaptive Triggers, 4-channel HD Haptics, Controller Speaker, Gyro, and Touchpad over Bluetooth!
+
+pub mod audio_pipe;
+pub mod descriptors;
+pub mod protocol;
+pub mod virtual_device;
+
+pub use audio_pipe::{
+    bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01, patch_usb_output_0x02,
+    patch_usb_output_0x02_ext, shape_haptic_sample, BridgeAudioOptions, BridgeAudioPipeline,
+    BtProtocolState, LightbarMode, OpusEncodeCallback,
+};
+pub use descriptors::{
+    configuration_descriptor, device_descriptor, hid_report_descriptor, string_descriptor,
+    DUALSENSE_EDGE_PID, DUALSENSE_PID, EP_AUDIO_OUT, EP_HID_IN, EP_HID_OUT, EP_MIC_IN, SONY_VID,
+};
+pub use protocol::{
+    IsoPacketDesc, Urb, UsbIpConnection, UsbIpDevice, UsbIpDeviceInfo, UsbIpServer,
+    OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST, OP_REQ_IMPORT, STATUS_OK, STATUS_STALL,
+    USBIP_CMD_SUBMIT, USBIP_CMD_UNLINK, USBIP_RET_SUBMIT, USBIP_RET_UNLINK, USBIP_VERSION,
+};
+pub use virtual_device::{VirtualDualSense, VirtualDualSenseHooks};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dualsense_core::crc::{verify_crc, SEED_BT_OUTPUT};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn submit_urb(
+        stream: &mut TcpStream,
+        seq: u32,
+        dir_in: bool,
+        ep: u8,
+        setup: [u8; 8],
+        out_data: &[u8],
+        in_len: usize,
+    ) -> (i32, Vec<u8>) {
+        let mut hdr = [0u8; 48];
+        hdr[0..4].copy_from_slice(&USBIP_CMD_SUBMIT.to_be_bytes());
+        hdr[4..8].copy_from_slice(&seq.to_be_bytes());
+        hdr[8..12].copy_from_slice(&1u32.to_be_bytes());
+        hdr[12..16].copy_from_slice(&(if dir_in { 1u32 } else { 0u32 }).to_be_bytes());
+        hdr[16..20].copy_from_slice(&(ep as u32).to_be_bytes());
+        let buf_len = if dir_in { in_len } else { out_data.len() };
+        hdr[24..28].copy_from_slice(&(buf_len as u32).to_be_bytes());
+        hdr[40..48].copy_from_slice(&setup);
+        stream.write_all(&hdr).unwrap();
+        if !dir_in && !out_data.is_empty() {
+            stream.write_all(out_data).unwrap();
+        }
+
+        let mut ret = [0u8; 48];
+        stream.read_exact(&mut ret).unwrap();
+        assert_eq!(u32::from_be_bytes([ret[0], ret[1], ret[2], ret[3]]), USBIP_RET_SUBMIT);
+        assert_eq!(u32::from_be_bytes([ret[4], ret[5], ret[6], ret[7]]), seq);
+        let status = i32::from_be_bytes([ret[20], ret[21], ret[22], ret[23]]);
+        let actual = u32::from_be_bytes([ret[24], ret[25], ret[26], ret[27]]) as usize;
+        let mut data = vec![0u8; if dir_in { actual } else { 0 }];
+        if dir_in && actual > 0 {
+            stream.read_exact(&mut data).unwrap();
+        }
+        (status, data)
+    }
+
+    #[test]
+    fn test_full_usbip_composite_dualsense_death_stranding_2_flow() {
+        let captured_outputs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured_vol = Arc::new(Mutex::new((0u8, false)));
+        let audio_pipe = Arc::new(BridgeAudioPipeline::new(
+            60,
+            Some(Box::new(|_pcm| {
+                let mut f = [0u8; 200];
+                f[0] = 0xF4;
+                Some(f)
+            })),
+        ));
+
+        let out_c = Arc::clone(&captured_outputs);
+        let vol_c = Arc::clone(&captured_vol);
+        let pipe_c = Arc::clone(&audio_pipe);
+        let hooks = VirtualDualSenseHooks {
+            get_feature: Box::new(|id| match id {
+                0x05 => Some(vec![0x05; 41]),
+                0x09 => Some(bt_feature_to_usb_feature(
+                    0x09,
+                    &[0x09, 0x35, 0x15, 0xA6, 0x4B, 0x2F, 0xD4, 0x08, 0x25, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    true,
+                )),
+                0x20 => Some(vec![0x20; 64]),
+                _ => None,
+            }),
+            output_report: Box::new(move |bytes| {
+                out_c.lock().unwrap().push(bytes.to_vec());
+            }),
+            audio_out_4ch: Box::new(move |pcm| {
+                pipe_c.push_usb_4ch_pcm(pcm, true);
+            }),
+            volume_changed: Box::new(move |vol, mute| {
+                *vol_c.lock().unwrap() = (vol, mute);
+            }),
+            ..Default::default()
+        };
+
+        let vds = Arc::new(VirtualDualSense::new("1-1", false, hooks));
+        let mut srv = UsbIpServer::start(0, Arc::clone(&vds), |_| {}, |_| {}).unwrap();
+        let addr = srv.local_addr();
+
+        // 1. OP_REQ_DEVLIST (like `usbip.exe list -r 127.0.0.1`)
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mut req = [0u8; 8];
+            req[0..2].copy_from_slice(&USBIP_VERSION.to_be_bytes());
+            req[2..4].copy_from_slice(&OP_REQ_DEVLIST.to_be_bytes());
+            s.write_all(&req).unwrap();
+
+            let mut hdr = [0u8; 12];
+            s.read_exact(&mut hdr).unwrap();
+            assert_eq!(u16::from_be_bytes([hdr[2], hdr[3]]), OP_REP_DEVLIST);
+            assert_eq!(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 1);
+            let mut dev_info = [0u8; 312 + 16]; // 312B device + 4*4B interfaces
+            s.read_exact(&mut dev_info).unwrap();
+            assert_eq!(u16::from_be_bytes([dev_info[300], dev_info[301]]), SONY_VID);
+            assert_eq!(u16::from_be_bytes([dev_info[302], dev_info[303]]), DUALSENSE_PID);
+            assert_eq!(dev_info[311], 4); // 4 interfaces
+        }
+
+        // 2. OP_REQ_IMPORT (like `usbip.exe attach -r 127.0.0.1 -b 1-1`)
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut imp = [0u8; 40];
+        imp[0..2].copy_from_slice(&USBIP_VERSION.to_be_bytes());
+        imp[2..4].copy_from_slice(&OP_REQ_IMPORT.to_be_bytes());
+        imp[8..11].copy_from_slice(b"1-1");
+        s.write_all(&imp).unwrap();
+        let mut imp_rep = [0u8; 8 + 312];
+        s.read_exact(&mut imp_rep).unwrap();
+        assert_eq!(u16::from_be_bytes([imp_rep[2], imp_rep[3]]), OP_REP_IMPORT);
+
+        // 3. GET_DESCRIPTOR (Device + Configuration + HID Report Descriptor)
+        let (st, dev_desc) = submit_urb(&mut s, 1, true, 0, [0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0], &[], 18);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(dev_desc.len(), 18);
+        assert_eq!(u16::from_le_bytes([dev_desc[8], dev_desc[9]]), SONY_VID);
+        assert_eq!(u16::from_le_bytes([dev_desc[10], dev_desc[11]]), DUALSENSE_PID);
+
+        let (st, cfg_desc) = submit_urb(&mut s, 2, true, 0, [0x80, 0x06, 0x00, 0x02, 0, 0, 227, 0], &[], 227);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(cfg_desc.len(), 227);
+
+        // 4. GET_REPORT Feature 0x09 (verify locally-administered synthetic MAC!)
+        let (st, f09) = submit_urb(&mut s, 3, true, 0, [0xA1, 0x01, 0x09, 0x03, 3, 0, 20, 0], &[], 20);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(f09[0], 0x09);
+        assert_eq!(f09[1], 0x34); // 0x35 ^ 0x01
+        assert_eq!(f09[6] & 0x02, 0x02); // locally-administered bit set
+
+        // 5. UAC 1.0 SET_CUR Speaker Volume (-12 dB -> 88%)
+        let vol_le = (-12i16 * 256).to_le_bytes();
+        let (st, _) = submit_urb(&mut s, 4, false, 0, [0x21, 0x01, 0x00, 0x02, 0x00, 0x02, 2, 0], &vol_le, 0);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(*captured_vol.lock().unwrap(), (88, false));
+
+        // 6. Death Stranding 2 sends Adaptive Trigger Output Report 0x02 on EP 0x03
+        let mut usb_out = [0u8; 63];
+        usb_out[0] = 0x02;
+        usb_out[1] = 0x04 | 0x08; // R2 & L2 adaptive triggers
+        usb_out[11] = 0x25; // Weapon opcode on R2
+        let (st, _) = submit_urb(&mut s, 5, false, EP_HID_OUT, [0; 8], &usb_out, 0);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(captured_outputs.lock().unwrap().len(), 1);
+
+        // 7. Push a simulated BT 0x31 input -> read back USB 0x01 on EP 0x84
+        let mut bt_in = [0u8; 78];
+        bt_in[0] = 0x31;
+        bt_in[2] = 0x99; // LX
+        let usb_in = bt_input_0x31_to_usb_0x01(&bt_in).unwrap();
+        vds.push_input(usb_in);
+        let (st, read_in) = submit_urb(&mut s, 6, true, EP_HID_IN, [0; 8], &[], 64);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(read_in[0], 0x01);
+        assert_eq!(read_in[1], 0x99);
+
+        // 8. Verify PS5-native embedded 0x36 & 0x39 packets + audio pipeline
+        let mut pcm_4ch = vec![0u8; 512 * 8];
+        for i in 0..512 {
+            let s16 = ((i as f32 * 0.1).sin() * 16000.0) as i16;
+            let o = i * 8;
+            pcm_4ch[o..o + 2].copy_from_slice(&s16.to_le_bytes());
+            pcm_4ch[o + 2..o + 4].copy_from_slice(&s16.to_le_bytes());
+            pcm_4ch[o + 4..o + 6].copy_from_slice(&s16.to_le_bytes());
+            pcm_4ch[o + 6..o + 8].copy_from_slice(&s16.to_le_bytes());
+        }
+        audio_pipe.push_usb_4ch_pcm(&pcm_4ch, true);
+        audio_pipe.push_usb_4ch_pcm(&pcm_4ch, true);
+        assert!(audio_pipe.is_haptics_active(Duration::from_secs(1)));
+        let (hap64, has_sig) = audio_pipe.pop_haptic_frame_64(1.0);
+        assert!(has_sig);
+        let opus = audio_pipe.take_opus_frames(1).unwrap();
+        assert_eq!(opus.len(), 200);
+        assert_eq!(opus[0], 0xF4);
+
+        let mut proto = BtProtocolState::new();
+        let opus_arr: [u8; 200] = opus.try_into().unwrap();
+        let pkt36 = proto.build_bt_0x36_embedded_usb_state(
+            &usb_out,
+            &BridgeAudioOptions::default(),
+            85,
+            false,
+            &hap64,
+            Some(&opus_arr),
+        );
+        assert_eq!(pkt36[0], 0x36);
+        assert_eq!(pkt36[2], 0x91);
+        assert_eq!(pkt36[11], 0x90);
+        assert_eq!(pkt36[142], 0x93);
+        assert!(verify_crc(SEED_BT_OUTPUT, &pkt36));
+
+        // Verify subtle Death Stranding 2 footsteps (~0.008 amplitude -> ±1 i8) are preserved & active
+        let mut subtle_pcm = vec![0u8; 512 * 8];
+        for i in 0..512 {
+            let o = i * 8;
+            let tiny: i16 = 260; // ~0.0079 -> ~1 in i8
+            subtle_pcm[o + 4..o + 6].copy_from_slice(&tiny.to_le_bytes());
+        }
+        audio_pipe.clear();
+        audio_pipe.push_usb_4ch_pcm(&subtle_pcm, false);
+        let (sub_hap, sub_sig) = audio_pipe.pop_haptic_frame_64(1.0);
+        assert!(sub_sig, "subtle footsteps must not be dropped by silence gate");
+        assert!(sub_hap.iter().any(|&v| v != 0));
+
+        // Verify trigger_power_cap uses high nibble (bits 4..7) of c[36] without clobbering haptics (bits 0..3)
+        let mut opts_cap = BridgeAudioOptions::default();
+        opts_cap.trigger_power_cap = 3;
+        let mut raw_out = [0u8; 63];
+        raw_out[0] = 0x02;
+        raw_out[37] = 0x02; // existing haptic reduction in low nibble
+        let patched = patch_usb_output_0x02(&raw_out, &opts_cap, 90);
+        assert_eq!(patched[37], 0x32);
+
+        // Verify narrow 2-sample gravel/footstep impulse at phase 7 (which 1-in-16 point sampling missed!)
+        let mut impulse_pcm = vec![0u8; 512 * 8];
+        let spike: i16 = 6000; // ~0.183 impulse on phase 7 & 8 only
+        for idx in [7usize, 8usize] {
+            let o = idx * 8;
+            impulse_pcm[o + 4..o + 6].copy_from_slice(&spike.to_le_bytes());
+        }
+        audio_pipe.clear();
+        audio_pipe.push_usb_4ch_pcm(&impulse_pcm, false);
+        let (imp_hap, imp_sig) = audio_pipe.pop_haptic_frame_64_shaped(1.35, true);
+        assert!(imp_sig, "narrow impulse spike at phase 7 must be captured");
+        assert!(imp_hap[0] >= 18, "footstep impulse should produce crisp i8 peak, got {}", imp_hap[0]);
+
+        // Verify soft-knee footstep boost lifts quiet footsteps while keeping noise silent and explosions clean
+        assert_eq!(shape_haptic_sample(0.001, 1.35, true), 0);
+        let lin_step = shape_haptic_sample(0.04, 1.0, false);
+        let boost_step = shape_haptic_sample(0.04, 1.35, true);
+        assert!(boost_step > lin_step + 4, "boosted footstep ({boost_step}) should feel much clearer than linear ({lin_step})");
+        let loud = shape_haptic_sample(1.0, 2.0, true);
+        assert!(loud >= 120);
+
+        // Verify MicMute preservation and init motor power reset
+        let mut proto2 = BtProtocolState::new();
+        let vol_pkt = proto2.build_bt_volume_0x31_ex(88, true, true, false);
+        assert_eq!(vol_pkt[3], 0x00); // didn't clobber speaker/HP volume
+        assert_eq!(vol_pkt[4], 0x02); // AllowAudioMute
+        assert_eq!(vol_pkt[12], 0x70); // SpeakerMute | HeadphoneMute | MicMute preserved!
+        assert!(verify_crc(SEED_BT_OUTPUT, &vol_pkt));
+
+        let init_pkt = proto2.build_bt_init_motor_power_0x31();
+        assert_eq!(init_pkt[4], 0x60); // AllowMotorPowerLevel | AllowHapticLowPassFilter
+        assert_eq!(init_pkt[39], 0x00); // 100% full trigger & haptic power
+        assert_eq!(init_pkt[42], 0x00); // HapticLowPassFilter off
+        assert!(verify_crc(SEED_BT_OUTPUT, &init_pkt));
+
+        // Verify active HD haptics guard strips stray zero-motor UseRumbleNotHaptics polls
+        let mut stray_poll = [0u8; 64];
+        stray_poll[0] = 0x02;
+        stray_poll[1] = 0x03; // EnableRumbleEmulation | UseRumbleNotHaptics
+        stray_poll[39] = 0x08; // UseRumbleNotHaptics2
+        let guarded = patch_usb_output_0x02_ext(&stray_poll, &BridgeAudioOptions::default(), 80, true);
+        assert_eq!(guarded[1] & 0x03, 0);
+        assert_eq!(guarded[39] & 0x08, 0);
+
+        // Verify 0x39 pre-increment pkt_counter matches DS5Dongle & ds5-bt-haptics
+        let mut proto3 = BtProtocolState::new();
+        let pkt39 = proto3.build_bt_0x39(36, false, false, &[0i8; 128], &[0u8; 400]);
+        assert_eq!(pkt39[9], 2);
+
+        drop(s);
+        srv.stop();
+    }
+}

@@ -1,0 +1,30 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+
+# Built installers, packaged archives & cached third-party binaries
+/dist/
+**/payload/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.tar.gz
+
+# Swift / macOS build outputs
+apps/DualSenseLab/.build/
+apps/DualSenseLab/*.app/
+*.xcarchive
+*.dSYM
+
+# Local firmware research dumps & analysis caches (do not commit proprietary binaries)
+/firmware/
+/graphify-out/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

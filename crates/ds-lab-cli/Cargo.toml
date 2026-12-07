@@ -1,0 +1,8 @@
+[package]
+name = "ds-lab-cli"
+version = "0.1.0"
+edition = "2021"
+description = "DualSense HID reverse-engineering and diagnostics CLI workbench"
+
+[dependencies]
+dualsense-core = { path = "../dualsense-core" }

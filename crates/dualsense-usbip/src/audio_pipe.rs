@@ -1,0 +1,802 @@
+//! Real-time 4-channel 48 kHz UAC -> Bluetooth DualSense Audio/Haptics Pipeline
+//! plus PS5-Native State Piggybacking (`0x90 0x3F` embedded in `0x36` while streaming!).
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use dualsense_core::crc::{fill_crc, SEED_BT_OUTPUT};
+use dualsense_core::{
+    bt_build_audio_0x36, bt_build_audio_0x36_with_state, bt_build_audio_0x39,
+    bt_build_audio_control, bt_build_haptics_0x32, SincResampler512To480,
+};
+
+/// Optional user overrides applied transparently to Death Stranding 2 / game `0x02` output reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightbarMode {
+    /// Pass game-driven RGB straight through (e.g., Death Stranding 2 BB mood / chiral alert).
+    GameNative,
+    /// Override lightbar with a fixed custom RGB color.
+    StaticRgb(u8, u8, u8),
+    /// Automatically color lightbar green -> amber -> red based on live battery percentage.
+    BatteryGradient,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BridgeAudioOptions {
+    pub haptics_gain: f32,
+    /// Enhances subtle 8-bit BT footsteps & surface textures with soft-knee micro-boost + soft-limiter.
+    pub footstep_boost: bool,
+    pub speaker_enabled: bool,
+    pub mute_amp_when_silent: bool,
+    pub double_frame_0x39: bool,
+    pub bt_buffer_length: u8,
+    pub max_haptic_latency_ms: usize,
+    pub mic_duplex_enabled: bool,
+    /// Optional trigger force reduction cap (0 = full 100% native force, 1..7 = -12.5% per step).
+    pub trigger_power_cap: u8,
+    pub lightbar_mode: LightbarMode,
+    /// Player LED brightness (0 = High, 1 = Medium, 2 = Low).
+    pub led_brightness: u8,
+}
+
+impl Default for BridgeAudioOptions {
+    fn default() -> Self {
+        Self {
+            haptics_gain: 1.0,
+            footstep_boost: true,
+            speaker_enabled: true,
+            mute_amp_when_silent: true,
+            double_frame_0x39: true,
+            bt_buffer_length: 36,
+            max_haptic_latency_ms: 60,
+            mic_duplex_enabled: false,
+            trigger_power_cap: 0,
+            lightbar_mode: LightbarMode::GameNative,
+            led_brightness: 0,
+        }
+    }
+}
+
+/// Callback type for encoding 480 stereo f32 frames @ 48 kHz into a 200-byte CELT 10ms CBR Opus frame.
+pub type OpusEncodeCallback = Box<dyn FnMut(&[f32; 960]) -> Option<[u8; 200]> + Send>;
+
+/// Lock-free-friendly elastic 4-channel UAC audio -> BT haptics + Opus speaker + BT mic pipeline.
+pub struct BridgeAudioPipeline {
+    haptics_in: Mutex<HapticsRing>,
+    speaker_in: Mutex<SpeakerQueue>,
+    mic_out: Mutex<VecDeque<i16>>,
+}
+
+struct HapticsRing {
+    /// Interleaved stereo f32 samples resampled 16:1 to 3 kHz (Ch 3 & Ch 4 from USB)
+    /// using signed peak-preserving block decimation so narrow 0.1-0.3 ms Death Stranding 2
+    /// footstep/gravel impulse spikes are NEVER dropped between 1-in-16 point samples!
+    samples_3khz: VecDeque<f32>,
+    max_samples_3khz: usize,
+    decim_phase: usize,
+    sum_l: f32,
+    sum_r: f32,
+    peak_l: f32,
+    peak_r: f32,
+    last_audible: Option<Instant>,
+    last_push: Option<Instant>,
+    peak_meter: f32,
+}
+
+struct SpeakerQueue {
+    /// Accumulates 512 stereo frames (1024 floats) at 48 kHz before sinc-resampling to 480 & Opus encoding.
+    accum: [f32; 1024],
+    accum_pos: usize,
+    resampler: SincResampler512To480,
+    encoder: Option<OpusEncodeCallback>,
+    encoded_frames: VecDeque<[u8; 200]>,
+    primed: bool,
+    last_audible: Option<Instant>,
+}
+
+impl BridgeAudioPipeline {
+    pub fn new(max_latency_ms: usize, opus_encoder: Option<OpusEncodeCallback>) -> Self {
+        // 3 kHz = 3 stereo frames/ms -> * 2 floats/frame = 6 floats/ms (minimum 64 stereo frames = 21.3 ms)
+        let max_frames_3khz = (max_latency_ms.clamp(20, 200) * 3).max(64);
+        Self {
+            haptics_in: Mutex::new(HapticsRing {
+                samples_3khz: VecDeque::with_capacity(max_frames_3khz * 2),
+                max_samples_3khz: max_frames_3khz * 2,
+                decim_phase: 0,
+                sum_l: 0.0,
+                sum_r: 0.0,
+                peak_l: 0.0,
+                peak_r: 0.0,
+                last_audible: None,
+                last_push: None,
+                peak_meter: 0.0,
+            }),
+            speaker_in: Mutex::new(SpeakerQueue {
+                accum: [0.0; 1024],
+                accum_pos: 0,
+                resampler: SincResampler512To480::new(),
+                encoder: opus_encoder,
+                encoded_frames: VecDeque::with_capacity(4),
+                primed: false,
+                last_audible: None,
+            }),
+            mic_out: Mutex::new(VecDeque::with_capacity(9600)),
+        }
+    }
+
+    pub fn set_max_latency_ms(&self, max_latency_ms: usize) {
+        if let Ok(mut h) = self.haptics_in.lock() {
+            h.max_samples_3khz = (max_latency_ms.clamp(20, 200) * 3).max(64) * 2;
+        }
+    }
+
+    pub fn has_opus_encoder(&self) -> bool {
+        self.speaker_in
+            .lock()
+            .map(|s| s.encoder.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Ingests one 1-ms (or N-frame) USB 4-channel 16-bit 48 kHz PCM packet (`[spkL, spkR, hapL, hapR]`).
+    pub fn push_usb_4ch_pcm(&self, bytes: &[u8], speaker_enabled: bool) {
+        let frames = bytes.len() / 8;
+        if frames == 0 {
+            return;
+        }
+        let now = Instant::now();
+
+        // 1. Haptics path (Channels 3 & 4 -> 3 kHz Voice Coil Actuators, signed peak-preserving 16:1 decimation)
+        if let Ok(mut h) = self.haptics_in.lock() {
+            let mut audible = false;
+            let mut block_peak: f32 = 0.0;
+            for i in 0..frames {
+                let o = i * 8;
+                let hl = i16::from_le_bytes([bytes[o + 4], bytes[o + 5]]) as f32 / 32768.0;
+                let hr = i16::from_le_bytes([bytes[o + 6], bytes[o + 7]]) as f32 / 32768.0;
+                let al = hl.abs();
+                let ar = hr.abs();
+                if al > 1.0 / 256.0 || ar > 1.0 / 256.0 {
+                    audible = true;
+                }
+                block_peak = block_peak.max(al).max(ar);
+
+                h.sum_l += hl;
+                h.sum_r += hr;
+                if al > h.peak_l.abs() {
+                    h.peak_l = hl;
+                }
+                if ar > h.peak_r.abs() {
+                    h.peak_r = hr;
+                }
+
+                h.decim_phase += 1;
+                if h.decim_phase == 16 {
+                    let avg_l = h.sum_l * (1.0 / 16.0);
+                    let avg_r = h.sum_r * (1.0 / 16.0);
+                    // Preserve smooth low-frequency bass (~1:1 since avg ~= peak) while keeping
+                    // 65% of sharp 0.1-0.3 ms gravel/footstep impulse spikes that point-sampling misses!
+                    let w_l = if avg_l * h.peak_l >= 0.0 { 0.65 } else { 0.50 };
+                    let w_r = if avg_r * h.peak_r >= 0.0 { 0.65 } else { 0.50 };
+                    let out_l = avg_l * (1.0 - w_l) + h.peak_l * w_l;
+                    let out_r = avg_r * (1.0 - w_r) + h.peak_r * w_r;
+
+                    h.samples_3khz.push_back(out_l);
+                    h.samples_3khz.push_back(out_r);
+
+                    h.decim_phase = 0;
+                    h.sum_l = 0.0;
+                    h.sum_r = 0.0;
+                    h.peak_l = 0.0;
+                    h.peak_r = 0.0;
+                }
+            }
+            h.last_push = Some(now);
+            if audible {
+                h.last_audible = Some(now);
+            }
+            // Fast attack / smooth release peak meter for live diagnostics
+            h.peak_meter = (h.peak_meter * 0.92).max(block_peak);
+            while h.samples_3khz.len() > h.max_samples_3khz {
+                h.samples_3khz.pop_front();
+                h.samples_3khz.pop_front();
+            }
+        }
+
+        // 2. Speaker / 3.5mm Headphone path (Channels 1 & 2 -> 16-tap Sinc 512->480 -> 200B CELT Opus)
+        if speaker_enabled {
+            if let Ok(mut s) = self.speaker_in.lock() {
+                if s.encoder.is_none() {
+                    return;
+                }
+                for i in 0..frames {
+                    let o = i * 8;
+                    let sl = i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0;
+                    let sr = i16::from_le_bytes([bytes[o + 2], bytes[o + 3]]) as f32 / 32768.0;
+                    if sl.abs() > 1.0 / 4096.0 || sr.abs() > 1.0 / 4096.0 {
+                        s.last_audible = Some(now);
+                    }
+                    let pos = s.accum_pos;
+                    s.accum[pos] = sl;
+                    s.accum[pos + 1] = sr;
+                    s.accum_pos += 2;
+                    if s.accum_pos == 1024 {
+                        s.accum_pos = 0;
+                        let active = s
+                            .last_audible
+                            .map(|t| now.duration_since(t) < Duration::from_millis(550))
+                            .unwrap_or(false);
+                        if !active {
+                            s.encoded_frames.clear();
+                            s.resampler.reset();
+                            s.primed = false;
+                            continue;
+                        }
+                        let mut out_480 = [0.0f32; 960];
+                        let accum_copy = s.accum;
+                        s.resampler.process(&accum_copy, &mut out_480);
+                        if let Some(ref mut enc) = s.encoder {
+                            if let Some(pkt) = enc(&out_480) {
+                                s.encoded_frames.push_back(pkt);
+                                while s.encoded_frames.len() > 4 {
+                                    s.encoded_frames.pop_front();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if real haptic energy arrived within the last `window`.
+    pub fn is_haptics_active(&self, window: Duration) -> bool {
+        self.haptics_in
+            .lock()
+            .ok()
+            .and_then(|h| h.last_audible)
+            .map(|t| t.elapsed() < window)
+            .unwrap_or(false)
+    }
+
+    /// True if real speaker/headphone audio arrived within the last `window`.
+    pub fn is_speaker_active(&self, window: Duration) -> bool {
+        self.speaker_in
+            .lock()
+            .ok()
+            .and_then(|s| s.last_audible)
+            .map(|t| t.elapsed() < window)
+            .unwrap_or(false)
+    }
+
+    /// Live Ch 3/4 HD Haptics peak level (`0..=100%`) for diagnostic display.
+    pub fn haptics_peak_percent(&self) -> u8 {
+        self.haptics_in
+            .lock()
+            .ok()
+            .map(|h| {
+                let stale = h
+                    .last_push
+                    .map(|t| t.elapsed() > Duration::from_millis(250))
+                    .unwrap_or(true);
+                if stale {
+                    0
+                } else {
+                    (h.peak_meter * 100.0).round().clamp(0.0, 100.0) as u8
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    /// Number of 3 kHz stereo haptic samples currently buffered.
+    pub fn haptic_samples_3khz_ready(&self) -> usize {
+        self.haptics_in
+            .lock()
+            .ok()
+            .map(|h| h.samples_3khz.len() / 2)
+            .unwrap_or(0)
+    }
+
+    /// Pops one 10.6667 ms haptic frame (32 stereo 3 kHz signed int8 = 64 bytes) using linear scaling.
+    pub fn pop_haptic_frame_64(&self, gain: f32) -> ([i8; 64], bool) {
+        self.pop_haptic_frame_64_shaped(gain, false)
+    }
+
+    /// Pops one 10.6667 ms haptic frame (64 bytes) with optional soft-knee micro-haptics detail boost.
+    pub fn pop_haptic_frame_64_shaped(&self, gain: f32, footstep_boost: bool) -> ([i8; 64], bool) {
+        let g = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+        let mut out = [0i8; 64];
+        let mut has_signal = false;
+
+        let Ok(mut h) = self.haptics_in.lock() else {
+            return (out, false);
+        };
+
+        for f in 0..32 {
+            let sl = h.samples_3khz.pop_front().unwrap_or(0.0);
+            let sr = h.samples_3khz.pop_front().unwrap_or(0.0);
+            if sl.abs() > 1.0 / 256.0 || sr.abs() > 1.0 / 256.0 {
+                has_signal = true;
+            }
+            let il = shape_haptic_sample(sl, g, footstep_boost);
+            let ir = shape_haptic_sample(sr, g, footstep_boost);
+            if il != 0 || ir != 0 {
+                has_signal = true;
+            }
+            out[f * 2] = il;
+            out[f * 2 + 1] = ir;
+        }
+        (out, has_signal)
+    }
+
+    /// Pops `frames_64_count` (1 or 2) complete 64-byte haptic frames ONLY when enough samples are buffered
+    /// (preventing partial-buffer zero-padding holes inside footsteps!), unless `allow_short_flush` is true
+    /// (e.g. when USB audio paused >25 ms and we want to drain the tail cleanly).
+    pub fn pop_haptic_frames_if_ready(
+        &self,
+        frames_64_count: usize,
+        gain: f32,
+        footstep_boost: bool,
+        allow_short_flush: bool,
+    ) -> Option<(Vec<i8>, bool)> {
+        let count = frames_64_count.clamp(1, 2);
+        let needed_stereo = count * 32;
+        let g = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+
+        let Ok(mut h) = self.haptics_in.lock() else {
+            return None;
+        };
+
+        let avail_stereo = h.samples_3khz.len() / 2;
+        if avail_stereo < needed_stereo {
+            let usb_stalled = h
+                .last_push
+                .map(|t| t.elapsed() >= Duration::from_millis(25))
+                .unwrap_or(true);
+            if !(allow_short_flush && usb_stalled) {
+                return None;
+            }
+        }
+
+        let mut out = vec![0i8; count * 64];
+        let mut has_signal = false;
+        for f in 0..needed_stereo {
+            let sl = h.samples_3khz.pop_front().unwrap_or(0.0);
+            let sr = h.samples_3khz.pop_front().unwrap_or(0.0);
+            if sl.abs() > 1.0 / 256.0 || sr.abs() > 1.0 / 256.0 {
+                has_signal = true;
+            }
+            let il = shape_haptic_sample(sl, g, footstep_boost);
+            let ir = shape_haptic_sample(sr, g, footstep_boost);
+            if il != 0 || ir != 0 {
+                has_signal = true;
+            }
+            out[f * 2] = il;
+            out[f * 2 + 1] = ir;
+        }
+        Some((out, has_signal))
+    }
+
+    /// Takes `count` consecutive 200-byte CELT Opus frames (1 for `0x36`, 2 for `0x39`), or `None` if silent/unprimed.
+    /// Primes to `count + 1` (matching `ds5-bt-haptics` `Speaker.cs`) so double-frame `0x39` bursts
+    /// don't immediately underrun into back-to-back `0x36` + `0x32` writes on gunshot onset!
+    pub fn take_opus_frames(&self, count: usize) -> Option<Vec<u8>> {
+        let mut s = self.speaker_in.lock().ok()?;
+        let prime_target = (count + 1).min(4);
+        if !s.primed && s.encoded_frames.len() < prime_target {
+            return None;
+        }
+        let take_n = s.encoded_frames.len().min(count);
+        if take_n == 0 {
+            s.primed = false;
+            return None;
+        }
+        s.primed = true;
+        let mut out = Vec::with_capacity(take_n * 200);
+        for _ in 0..take_n {
+            if let Some(frame) = s.encoded_frames.pop_front() {
+                out.extend_from_slice(&frame);
+            }
+        }
+        Some(out)
+    }
+
+    /// Pushes decoded 48 kHz mono mic PCM samples from BT `0xD4` Opus frames into the USB mic ring.
+    pub fn push_bt_mic_mono_pcm(&self, samples: &[i16]) {
+        if let Ok(mut q) = self.mic_out.lock() {
+            for &s in samples {
+                q.push_back(s);
+            }
+            while q.len() > 9600 {
+                q.pop_front();
+            }
+        }
+    }
+
+    /// Reads 2-channel 16-bit 48 kHz stereo PCM into USB Isochronous IN buffer (duplicates mono mic to L/R).
+    pub fn read_usb_mic_2ch_pcm(&self, out_bytes: &mut [u8]) {
+        let frames = out_bytes.len() / 4;
+        if let Ok(mut q) = self.mic_out.lock() {
+            for i in 0..frames {
+                let s = q.pop_front().unwrap_or(0);
+                let le = s.to_le_bytes();
+                let o = i * 4;
+                out_bytes[o] = le[0];
+                out_bytes[o + 1] = le[1];
+                out_bytes[o + 2] = le[0];
+                out_bytes[o + 3] = le[1];
+            }
+        } else {
+            out_bytes.fill(0);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut h) = self.haptics_in.lock() {
+            h.samples_3khz.clear();
+            h.decim_phase = 0;
+            h.sum_l = 0.0;
+            h.sum_r = 0.0;
+            h.peak_l = 0.0;
+            h.peak_r = 0.0;
+            h.peak_meter = 0.0;
+        }
+        if let Ok(mut s) = self.speaker_in.lock() {
+            s.accum.fill(0.0);
+            s.accum_pos = 0;
+            s.resampler.reset();
+            s.encoded_frames.clear();
+            s.primed = false;
+        }
+        if let Ok(mut m) = self.mic_out.lock() {
+            m.clear();
+        }
+    }
+}
+
+/// Converts a normalized 3 kHz haptic sample `x` (`-1.0..=1.0`) into DualSense BT signed `i8`.
+/// When `footstep_boost` is enabled, applies a smooth soft-knee low-level tactile lift so subtle
+/// `-32..-20 dBFS` Death Stranding 2 footsteps/gravel rise cleanly above the 8-bit VCM deadzone
+/// while soft-limiting loud explosions above 0.85 to avoid harsh square-wave buzzing.
+#[inline]
+pub fn shape_haptic_sample(x: f32, gain: f32, footstep_boost: bool) -> i8 {
+    let u = x * gain;
+    if !footstep_boost {
+        return (u * 127.0).round().clamp(-128.0, 127.0) as i8;
+    }
+    let a = u.abs();
+    if a < 0.003 {
+        return 0;
+    }
+    let gate = ((a - 0.003) / 0.009).clamp(0.0, 1.0);
+    let r = a / 0.14;
+    let mut y = a * (1.0 + (0.65 * gate) / (1.0 + r * r));
+    if y > 0.85 {
+        y = 0.85 + 0.15 * ((y - 0.85) / 0.15).tanh();
+    }
+    (u.signum() * y * 127.0).round().clamp(-128.0, 127.0) as i8
+}
+
+/// Shared BT packet sequence + packet counter manager with PS5-native state embedding.
+pub struct BtProtocolState {
+    seq: u8,
+    pkt_counter: u8,
+}
+
+impl Default for BtProtocolState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BtProtocolState {
+    pub fn new() -> Self {
+        Self {
+            seq: 0,
+            pkt_counter: 0,
+        }
+    }
+
+    #[inline]
+    pub fn next_seq(&mut self) -> u8 {
+        let s = self.seq & 0x0F;
+        self.seq = self.seq.wrapping_add(1) & 0x0F;
+        s
+    }
+
+    pub fn build_audio_control(&mut self, mic_enabled: bool) -> [u8; 142] {
+        let seq = self.next_seq();
+        bt_build_audio_control(seq, mic_enabled)
+    }
+
+    /// Converts a raw 48..64-byte USB Output Report `0x02` (from Death Stranding 2 / `libScePad`)
+    /// into a 78-byte Bluetooth `0x31` output report with user overrides applied cleanly.
+    pub fn build_bt_0x31_from_usb(
+        &mut self,
+        usb_0x02: &[u8],
+        opts: &BridgeAudioOptions,
+        battery_percent: u8,
+    ) -> [u8; 78] {
+        self.build_bt_0x31_from_usb_guarded(usb_0x02, opts, battery_percent, false)
+    }
+
+    /// Full 63-byte `SetStateData` USB `0x02` -> BT `0x31` conversion (preserving Edge bytes `48..63`
+    /// like `DS5Dongle`) plus active-HD-haptics guard against stray idle `UseRumbleNotHaptics` polls.
+    pub fn build_bt_0x31_from_usb_guarded(
+        &mut self,
+        usb_0x02: &[u8],
+        opts: &BridgeAudioOptions,
+        battery_percent: u8,
+        haptics_active: bool,
+    ) -> [u8; 78] {
+        let usb_patched = patch_usb_output_0x02_ext(usb_0x02, opts, battery_percent, haptics_active);
+        let mut pkt = [0u8; 78];
+        pkt[0] = 0x31;
+        pkt[1] = self.next_seq() << 4;
+        pkt[2] = 0x10; // DS_OUTPUT_TAG
+        pkt[3..66].copy_from_slice(&usb_patched[1..64]);
+        fill_crc(SEED_BT_OUTPUT, &mut pkt);
+        pkt
+    }
+
+    /// Builds a PS5-native 398-byte `0x36` carrying an embedded `0x90 0x3F` USB `0x02` state block
+    /// alongside 1 frame of HD haptics (and optional 200B Opus speaker audio).
+    pub fn build_bt_0x36_embedded_usb_state(
+        &mut self,
+        usb_0x02: &[u8],
+        opts: &BridgeAudioOptions,
+        battery_percent: u8,
+        headphones: bool,
+        hap_64: &[i8; 64],
+        opus_200: Option<&[u8; 200]>,
+    ) -> [u8; 398] {
+        let usb_patched = patch_usb_output_0x02(usb_0x02, opts, battery_percent);
+        let seq = self.next_seq();
+        let ctr = self.pkt_counter;
+        self.pkt_counter = self.pkt_counter.wrapping_add(1);
+        bt_build_audio_0x36_with_state(
+            seq,
+            ctr,
+            opts.bt_buffer_length,
+            headphones,
+            opts.mic_duplex_enabled,
+            &usb_patched,
+            hap_64,
+            opus_200,
+        )
+    }
+
+    pub fn build_bt_0x36(
+        &mut self,
+        buf_len: u8,
+        headphones: bool,
+        mic_enabled: bool,
+        hap_64: &[i8; 64],
+        opus_200: &[u8; 200],
+    ) -> [u8; 398] {
+        let seq = self.next_seq();
+        let ctr = self.pkt_counter;
+        self.pkt_counter = self.pkt_counter.wrapping_add(1);
+        bt_build_audio_0x36(seq, ctr, buf_len, headphones, mic_enabled, hap_64, opus_200)
+    }
+
+    pub fn build_bt_0x39(
+        &mut self,
+        buf_len: u8,
+        headphones: bool,
+        mic_enabled: bool,
+        hap_128: &[i8; 128],
+        opus_400: &[u8; 400],
+    ) -> [u8; 547] {
+        let seq = self.next_seq();
+        // Pre-increment by 2 to match DS5Dongle (`audio.cpp:175`) & ds5-bt-haptics (`Protocol.cs:119-120`)
+        self.pkt_counter = self.pkt_counter.wrapping_add(2);
+        let ctr = self.pkt_counter;
+        bt_build_audio_0x39(seq, ctr, buf_len, headphones, mic_enabled, hap_128, opus_400)
+    }
+
+    pub fn build_bt_0x32_haptics(
+        &mut self,
+        buf_len: u8,
+        mic_enabled: bool,
+        frames: &[i8],
+    ) -> [u8; 142] {
+        let seq = self.next_seq();
+        let ctr = self.pkt_counter;
+        let step = if frames.len() > 64 { 2 } else { 1 };
+        self.pkt_counter = self.pkt_counter.wrapping_add(step);
+        bt_build_haptics_0x32(seq, ctr, buf_len, mic_enabled, frames)
+    }
+
+    /// Builds a `0x31` speaker/headphone volume + mute packet synced from Windows UAC Feature Unit 2.
+    pub fn build_bt_volume_0x31(&mut self, spk_vol_0_100: u8, muted: bool) -> [u8; 78] {
+        self.build_bt_volume_0x31_ex(spk_vol_0_100, muted, false, true)
+    }
+
+    /// Extended volume/mute `0x31` builder that preserves hardware `MicMute` (bit 4 of `c[9]`) so
+    /// silent-amp toggling NEVER unmutes the controller mic or overwrites game-set speaker volume!
+    pub fn build_bt_volume_0x31_ex(
+        &mut self,
+        spk_vol_0_100: u8,
+        muted: bool,
+        mic_muted: bool,
+        include_volume: bool,
+    ) -> [u8; 78] {
+        let mut pkt = [0u8; 78];
+        pkt[0] = 0x31;
+        pkt[1] = self.next_seq() << 4;
+        pkt[2] = 0x10;
+        let c = &mut pkt[3..50];
+        if include_volume {
+            c[0] = 0x10 | 0x20; // AllowHeadphoneVolume | AllowSpeakerVolume
+            let v = spk_vol_0_100.min(100);
+            c[4] = v;
+            c[5] = v;
+        }
+        c[1] = 0x02; // AllowAudioMute
+        c[9] = (if muted { 0x60 } else { 0x00 }) | (if mic_muted { 0x10 } else { 0x00 });
+        fill_crc(SEED_BT_OUTPUT, &mut pkt);
+        pkt
+    }
+
+    /// Builds a `0x31` AudioControl packet enabling NoiseCancelEnable (`0x08`) so the speaker is never attenuated.
+    pub fn build_bt_speaker_init_0x31(&mut self) -> [u8; 78] {
+        let mut pkt = [0u8; 78];
+        pkt[0] = 0x31;
+        pkt[1] = self.next_seq() << 4;
+        pkt[2] = 0x10;
+        let c = &mut pkt[3..50];
+        c[0] = 0x80; // AllowAudioControl
+        c[7] = 0x08; // NoiseCancelEnable (keeps BT speaker full-level; DS5Dongle #263/#281)
+        fill_crc(SEED_BT_OUTPUT, &mut pkt);
+        pkt
+    }
+
+    /// Builds an initial `0x31` packet resetting Trigger & Haptic motor power to 100% (0 reduction)
+    /// and disabling `HapticLowPassFilter` so every BT session starts with full crisp tactile force!
+    pub fn build_bt_init_motor_power_0x31(&mut self) -> [u8; 78] {
+        let mut pkt = [0u8; 78];
+        pkt[0] = 0x31;
+        pkt[1] = self.next_seq() << 4;
+        pkt[2] = 0x10;
+        let c = &mut pkt[3..50];
+        c[1] = 0x40 | 0x20; // AllowMotorPowerLevel | AllowHapticLowPassFilter
+        c[36] = 0x00;       // 0% haptic reduction (low nibble) | 0% trigger reduction (high nibble)
+        c[39] = 0x00;       // HapticLowPassFilter = OFF
+        fill_crc(SEED_BT_OUTPUT, &mut pkt);
+        pkt
+    }
+}
+
+/// Applies non-destructive user preferences onto a 63-byte USB Output Report `0x02`
+/// without breaking Death Stranding 2 adaptive triggers or audio routing.
+pub fn patch_usb_output_0x02(
+    usb_0x02: &[u8],
+    opts: &BridgeAudioOptions,
+    battery_percent: u8,
+) -> [u8; 63] {
+    let full = patch_usb_output_0x02_ext(usb_0x02, opts, battery_percent, false);
+    let mut out = [0u8; 63];
+    out.copy_from_slice(&full[..63]);
+    out
+}
+
+/// Full 64-byte USB Output Report `0x02` patcher (1B report ID + 63B `SetStateData` for DS5 & Edge),
+/// with optional guard keeping 3 kHz VCM HD haptics active against stray zero-motor rumble polls.
+pub fn patch_usb_output_0x02_ext(
+    usb_0x02: &[u8],
+    opts: &BridgeAudioOptions,
+    battery_percent: u8,
+    haptics_active: bool,
+) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[0] = 0x02;
+    let copy_len = usb_0x02.len().min(64);
+    out[..copy_len].copy_from_slice(&usb_0x02[..copy_len]);
+    let c = &mut out[1..48];
+
+    // Guard active 3 kHz HD Haptics against stray zero-motor classic rumble polls from Steam/GameInput
+    if haptics_active && c[2] == 0 && c[3] == 0 {
+        c[0] &= !0x03;  // Clear EnableRumbleEmulation | UseRumbleNotHaptics
+        c[38] &= !0x08; // Clear UseRumbleNotHaptics2
+        if (c[1] & 0x02) != 0 {
+            c[9] &= !0x84; // Clear HapticPowerSave | HapticMute
+        }
+    }
+
+    // Keep NoiseCancelEnable set whenever host updates AudioControl so speaker is never attenuated
+    if (c[0] & 0x80) != 0 {
+        c[7] |= 0x08;
+    }
+
+    // Optional trigger power reduction cap (0 = full native Death Stranding 2 trigger strength!)
+    // c[36] low nibble (bits 0..3) = haptic/rumble power reduction, high nibble (bits 4..7) = trigger power reduction!
+    if opts.trigger_power_cap > 0 {
+        c[1] |= 0x40; // valid_flag1: MotorPowerReduction
+        let existing_hap = c[36] & 0x0F;
+        let existing_trig = (c[36] >> 4) & 0x0F;
+        let capped_trig = existing_trig.max(opts.trigger_power_cap.min(7));
+        c[36] = existing_hap | (capped_trig << 4);
+    }
+
+    // Optional Lightbar override (default is GameNative so Death Stranding 2 controls BB/chiral LEDs)
+    match opts.lightbar_mode {
+        LightbarMode::GameNative => {}
+        LightbarMode::StaticRgb(r, g, b) => {
+            c[1] |= 0x04;
+            c[44] = r;
+            c[45] = g;
+            c[46] = b;
+        }
+        LightbarMode::BatteryGradient => {
+            let (r, g, b) = if battery_percent >= 60 {
+                (20, 220, 120)
+            } else if battery_percent >= 25 {
+                (255, 170, 20)
+            } else {
+                (255, 30, 30)
+            };
+            c[1] |= 0x04;
+            c[44] = r;
+            c[45] = g;
+            c[46] = b;
+        }
+    }
+
+    // Optional Player LED brightness override when player LEDs are touched
+    if (c[1] & 0x10) != 0 && opts.led_brightness <= 2 {
+        c[38] |= 0x01; // AllowLightBrightnessChange
+        c[42] = opts.led_brightness;
+    }
+
+    out
+}
+
+/// Converts a 78-byte Bluetooth Enhanced Input Report `0x31` into a 64-byte USB Input Report `0x01`.
+/// Returns `None` if the packet is a Bluetooth microphone Opus frame (`(buf[1] >> 1) & 1 != 0`).
+pub fn bt_input_0x31_to_usb_0x01(bt_report: &[u8]) -> Option<[u8; 64]> {
+    if bt_report.len() < 65 || bt_report[0] != 0x31 {
+        return None;
+    }
+    if ((bt_report[1] >> 1) & 1) != 0 {
+        return None;
+    }
+    let mut usb = [0u8; 64];
+    usb[0] = 0x01;
+    usb[1..64].copy_from_slice(&bt_report[2..65]);
+    Some(usb)
+}
+
+/// Strips the 4-byte BT CRC from a Bluetooth Feature Report and optionally synthesizes a
+/// locally-administered MAC in Feature Report `0x09` so Windows / Steam / GameInput treat the
+/// virtual USB DualSense as an independent wired pad without disconnecting the Bluetooth link!
+pub fn bt_feature_to_usb_feature(report_id: u8, bt_feature: &[u8], synthetic_mac: bool) -> Vec<u8> {
+    let expected_usb_len = match report_id {
+        0x05 => 41,
+        0x09 => 20,
+        0x0B => 42,
+        0x20 => 64,
+        0x22 => 64,
+        _ => bt_feature.len(),
+    };
+    let mut out = vec![0u8; expected_usb_len];
+    let copy_len = bt_feature.len().min(expected_usb_len);
+    out[..copy_len].copy_from_slice(&bt_feature[..copy_len]);
+    if !out.is_empty() {
+        out[0] = report_id;
+    }
+    // Zero trailing 4-byte BT 0xA3 CRC on standard feature reports so USB matches wired DualSense
+    if matches!(report_id, 0x05 | 0x09 | 0x0B | 0x20 | 0x22)
+        && bt_feature.len() >= expected_usb_len
+        && out.len() >= 5
+    {
+        let crc_start = out.len() - 4;
+        out[crc_start..].fill(0);
+    }
+    if report_id == 0x09 && synthetic_mac && out.len() >= 7 {
+        // Flip LSB and set IEEE locally-administered bit (MSB byte 6 in LE MAC)
+        out[1] ^= 0x01;
+        out[6] |= 0x02;
+    }
+    out
+}

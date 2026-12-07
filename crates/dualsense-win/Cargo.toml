@@ -1,0 +1,13 @@
+[package]
+name = "dualsense-win"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows DualSense Bridge driver-app: Virtual Composite USB DualSense (HD Haptics, Adaptive Triggers, Speaker, Gyro, Touchpad) over Bluetooth for Death Stranding 2 & libScePad PC games"
+
+[[bin]]
+name = "DualSenseBridge"
+path = "src/main.rs"
+
+[dependencies]
+dualsense-core = { path = "../dualsense-core" }
+dualsense-usbip = { path = "../dualsense-usbip" }

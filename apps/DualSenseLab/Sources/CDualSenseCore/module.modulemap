@@ -1,0 +1,4 @@
+module CDualSenseCore {
+    header "../../../../crates/dualsense-core/include/dualsense_core.h"
+    export *
+}

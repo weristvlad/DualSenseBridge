@@ -1,0 +1,239 @@
+//! Pure-std JSON settings persistence (`%APPDATA%\DualSenseBridge\settings.json`).
+
+use std::fs;
+use std::path::PathBuf;
+
+use dualsense_usbip::{BridgeAudioOptions, LightbarMode};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeSettings {
+    pub bridge_enabled: bool,
+    pub auto_attach_usbip: bool,
+    pub synthetic_mac: bool,
+    pub hidhide_cloak_bt: bool,
+    pub keepalive_enabled: bool,
+    pub haptics_gain: f32,
+    pub footstep_boost: bool,
+    pub speaker_enabled: bool,
+    pub mute_amp_when_silent: bool,
+    pub mic_duplex_enabled: bool,
+    pub double_frame_0x39: bool,
+    pub bt_buffer_length: u8,
+    pub max_haptic_latency_ms: usize,
+    pub trigger_power_cap: u8,
+    pub lightbar_mode: LightbarMode,
+    pub led_brightness: u8,
+    pub idle_power_off_minutes: u32,
+    pub start_with_windows: bool,
+    pub minimize_to_tray: bool,
+    pub usbip_port: u16,
+}
+
+impl Default for BridgeSettings {
+    fn default() -> Self {
+        Self {
+            bridge_enabled: true,
+            auto_attach_usbip: true,
+            synthetic_mac: true,
+            hidhide_cloak_bt: true,
+            keepalive_enabled: false,
+            haptics_gain: 1.0,
+            footstep_boost: true,
+            speaker_enabled: true,
+            mute_amp_when_silent: true,
+            mic_duplex_enabled: false,
+            double_frame_0x39: true,
+            bt_buffer_length: 36,
+            max_haptic_latency_ms: 60,
+            trigger_power_cap: 0,
+            lightbar_mode: LightbarMode::GameNative,
+            led_brightness: 0,
+            idle_power_off_minutes: 0,
+            start_with_windows: false,
+            minimize_to_tray: true,
+            usbip_port: 3240,
+        }
+    }
+}
+
+impl BridgeSettings {
+    pub fn to_audio_options(&self) -> BridgeAudioOptions {
+        let gain = if self.haptics_gain.is_finite() {
+            self.haptics_gain.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        BridgeAudioOptions {
+            haptics_gain: gain,
+            footstep_boost: self.footstep_boost,
+            speaker_enabled: self.speaker_enabled,
+            mute_amp_when_silent: self.mute_amp_when_silent,
+            double_frame_0x39: self.double_frame_0x39,
+            bt_buffer_length: self.bt_buffer_length.clamp(32, 96),
+            max_haptic_latency_ms: self.max_haptic_latency_ms.clamp(20, 200),
+            mic_duplex_enabled: self.mic_duplex_enabled,
+            trigger_power_cap: self.trigger_power_cap.min(7),
+            lightbar_mode: self.lightbar_mode,
+            led_brightness: self.led_brightness.min(2),
+        }
+    }
+
+    pub fn config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("DualSenseBridge")
+                .join("settings.json");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("DualSenseBridge")
+                .join("settings.json");
+        }
+        PathBuf::from("settings.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        match fs::read_to_string(&path) {
+            Ok(txt) => Self::from_json(&txt),
+            Err(_) => Self::default(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, self.to_json())
+    }
+
+    pub fn to_json(&self) -> String {
+        let (lb_kind, lb_r, lb_g, lb_b) = match self.lightbar_mode {
+            LightbarMode::GameNative => ("game_native", 0u8, 140u8, 255u8),
+            LightbarMode::BatteryGradient => ("battery", 0u8, 220u8, 120u8),
+            LightbarMode::StaticRgb(r, g, b) => ("static", r, g, b),
+        };
+        format!(
+            "{{\n\
+  \"bridge_enabled\": {},\n\
+  \"auto_attach_usbip\": {},\n\
+  \"synthetic_mac\": {},\n\
+  \"hidhide_cloak_bt\": {},\n\
+  \"keepalive_enabled\": {},\n\
+  \"haptics_gain\": {:.3},\n\
+  \"footstep_boost\": {},\n\
+  \"speaker_enabled\": {},\n\
+  \"mute_amp_when_silent\": {},\n\
+  \"mic_duplex_enabled\": {},\n\
+  \"double_frame_0x39\": {},\n\
+  \"bt_buffer_length\": {},\n\
+  \"max_haptic_latency_ms\": {},\n\
+  \"trigger_power_cap\": {},\n\
+  \"lightbar_mode\": \"{}\",\n\
+  \"lightbar_r\": {},\n\
+  \"lightbar_g\": {},\n\
+  \"lightbar_b\": {},\n\
+  \"led_brightness\": {},\n\
+  \"idle_power_off_minutes\": {},\n\
+  \"start_with_windows\": {},\n\
+  \"minimize_to_tray\": {},\n\
+  \"usbip_port\": {}\n\
+}}\n",
+            self.bridge_enabled,
+            self.auto_attach_usbip,
+            self.synthetic_mac,
+            self.hidhide_cloak_bt,
+            self.keepalive_enabled,
+            self.haptics_gain,
+            self.footstep_boost,
+            self.speaker_enabled,
+            self.mute_amp_when_silent,
+            self.mic_duplex_enabled,
+            self.double_frame_0x39,
+            self.bt_buffer_length,
+            self.max_haptic_latency_ms,
+            self.trigger_power_cap,
+            lb_kind,
+            lb_r,
+            lb_g,
+            lb_b,
+            self.led_brightness,
+            self.idle_power_off_minutes,
+            self.start_with_windows,
+            self.minimize_to_tray,
+            self.usbip_port
+        )
+    }
+
+    pub fn from_json(text: &str) -> Self {
+        let mut s = Self::default();
+        let mut lb_kind = String::from("game_native");
+        let mut lb_r = 0u8;
+        let mut lb_g = 140u8;
+        let mut lb_b = 255u8;
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim().trim_end_matches(',');
+            let Some((k_raw, v_raw)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k_raw.trim().trim_matches('"');
+            let val = v_raw.trim().trim_matches('"');
+            match key {
+                "bridge_enabled" => if let Ok(b) = val.parse() { s.bridge_enabled = b; },
+                "auto_attach_usbip" => if let Ok(b) = val.parse() { s.auto_attach_usbip = b; },
+                "synthetic_mac" => if let Ok(b) = val.parse() { s.synthetic_mac = b; },
+                "hidhide_cloak_bt" => if let Ok(b) = val.parse() { s.hidhide_cloak_bt = b; },
+                "keepalive_enabled" => if let Ok(b) = val.parse() { s.keepalive_enabled = b; },
+                "haptics_gain" => if let Ok(v) = val.parse::<f32>() { if v.is_finite() { s.haptics_gain = v.clamp(0.1, 4.0); } },
+                "footstep_boost" => if let Ok(b) = val.parse() { s.footstep_boost = b; },
+                "speaker_enabled" => if let Ok(b) = val.parse() { s.speaker_enabled = b; },
+                "mute_amp_when_silent" => if let Ok(b) = val.parse() { s.mute_amp_when_silent = b; },
+                "mic_duplex_enabled" => if let Ok(b) = val.parse() { s.mic_duplex_enabled = b; },
+                "double_frame_0x39" => if let Ok(b) = val.parse() { s.double_frame_0x39 = b; },
+                "bt_buffer_length" => if let Ok(v) = val.parse::<u8>() { s.bt_buffer_length = v.clamp(32, 96); },
+                "max_haptic_latency_ms" => if let Ok(v) = val.parse::<usize>() { s.max_haptic_latency_ms = v.clamp(20, 200); },
+                "trigger_power_cap" => if let Ok(v) = val.parse::<u8>() { s.trigger_power_cap = v.min(7); },
+                "lightbar_mode" => lb_kind = val.to_string(),
+                "lightbar_r" => if let Ok(v) = val.parse::<u8>() { lb_r = v; },
+                "lightbar_g" => if let Ok(v) = val.parse::<u8>() { lb_g = v; },
+                "lightbar_b" => if let Ok(v) = val.parse::<u8>() { lb_b = v; },
+                "led_brightness" => if let Ok(v) = val.parse::<u8>() { s.led_brightness = v.min(2); },
+                "idle_power_off_minutes" => if let Ok(v) = val.parse::<u32>() { s.idle_power_off_minutes = v.min(180); },
+                "start_with_windows" => if let Ok(b) = val.parse() { s.start_with_windows = b; },
+                "minimize_to_tray" => if let Ok(b) = val.parse() { s.minimize_to_tray = b; },
+                "usbip_port" => if let Ok(v) = val.parse::<u16>() { if v >= 1024 { s.usbip_port = v; } },
+                _ => {}
+            }
+        }
+
+        s.lightbar_mode = match lb_kind.as_str() {
+            "battery" => LightbarMode::BatteryGradient,
+            "static" => LightbarMode::StaticRgb(lb_r, lb_g, lb_b),
+            _ => LightbarMode::GameNative,
+        };
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_json_roundtrip() {
+        let mut s = BridgeSettings::default();
+        s.haptics_gain = 1.75;
+        s.bt_buffer_length = 56;
+        s.trigger_power_cap = 2;
+        s.lightbar_mode = LightbarMode::StaticRgb(0, 180, 255);
+        s.idle_power_off_minutes = 15;
+        s.start_with_windows = true;
+        let json = s.to_json();
+        let parsed = BridgeSettings::from_json(&json);
+        assert_eq!(s, parsed);
+    }
+}

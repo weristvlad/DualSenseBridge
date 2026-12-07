@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "dualsense-installer"
+version = "0.1.0"
+edition = "2021"
+description = "All-in-One Windows x64 Setup Wizard for DualSense Bridge (app + opus.dll + usbip-win2 + HidHide)"
+
+[[bin]]
+name = "DualSenseBridge-Setup-x64"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true

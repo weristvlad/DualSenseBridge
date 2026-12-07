@@ -1,0 +1,9 @@
+[package]
+name = "dualsense-core"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform Sony DualSense HID protocol, adaptive triggers, IMU fusion, and HD haptics engine"
+
+[lib]
+name = "dualsense_core"
+crate-type = ["rlib", "staticlib"]

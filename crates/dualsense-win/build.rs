@@ -35,11 +35,23 @@ fn main() {
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         }) {
+            let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+            let mut parts = ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+            let maj = parts.next().unwrap_or(0);
+            let min = parts.next().unwrap_or(1);
+            let pat = parts.next().unwrap_or(0);
+            let rc_src = std::fs::read_to_string(manifest_dir.join("app.rc")).unwrap_or_default();
+            let patched_rc = rc_src
+                .replace("0,1,0,0", &format!("{maj},{min},{pat},0"))
+                .replace("0.1.0.0", &format!("{maj}.{min}.{pat}.0"));
+            let gen_rc = out_dir.join("app_ver.rc");
+            let _ = std::fs::write(&gen_rc, patched_rc);
             let res_obj = out_dir.join("app_res.o");
-            let rc_path = manifest_dir.join("app.rc");
             let status = Command::new(windres)
                 .current_dir(&manifest_dir)
-                .arg(&rc_path)
+                .arg("-I")
+                .arg(&manifest_dir)
+                .arg(&gen_rc)
                 .arg("-O")
                 .arg("coff")
                 .arg("-o")

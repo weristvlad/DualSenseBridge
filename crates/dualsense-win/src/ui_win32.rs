@@ -34,12 +34,19 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use dualsense_usbip::LightbarMode;
 
     use crate::bridge::{TestSoundKind, TriggerPreset};
     use crate::pad_canvas_win32::{create_pad_canvas, update_pad_canvas};
+    use crate::updater::{
+        check_for_updates, download_and_launch_installer, open_url_in_browser, UpdateCheckOutcome,
+        APP_VERSION,
+    };
     use crate::win_system::set_start_with_windows;
+
+    static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
 
     type Hwnd = *mut c_void;
     type Hinstance = *mut c_void;
@@ -90,6 +97,7 @@ mod imp {
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_SHOW_EXISTING: u32 = WM_APP + 2;
+    const WM_QUIT_FOR_UPDATE: u32 = WM_APP + 3;
     const MSGFLT_ALLOW: u32 = 1;
 
     const BM_GETCHECK: u32 = 0x00F0;
@@ -187,12 +195,14 @@ mod imp {
     const ID_BTN_POWEROFF: u16 = 404;
     const ID_BTN_QUIT: u16 = 405;
     const ID_BTN_INSTALL_DEPS: u16 = 406;
+    const ID_BTN_CHECK_UPDATE: u16 = 407;
 
     const ID_TRAY_OPEN: u16 = 501;
     const ID_TRAY_REATTACH: u16 = 502;
     const ID_TRAY_POWEROFF: u16 = 503;
     const ID_TRAY_QUIT: u16 = 504;
     const ID_TRAY_INSTALL_DEPS: u16 = 505;
+    const ID_TRAY_CHECK_UPDATE: u16 = 506;
 
     const ID_TAB_SETTINGS: u16 = 601;
     const ID_TAB_TEST: u16 = 602;
@@ -749,12 +759,14 @@ mod imp {
             return;
         }
         let open_s = wide("Open DualSense Bridge");
+        let update_s = wide(&format!("Check for Updates (v{APP_VERSION})..."));
         let install_s = wide("Install Missing Drivers (usbip + HidHide)");
         let reattach_s = wide("Re-Attach Virtual USB");
         let pwr_s = wide("Power Off Controller");
         let quit_s = wide("Quit DualSense Bridge");
 
         AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN as usize, open_s.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATE as usize, update_s.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TRAY_INSTALL_DEPS as usize, install_s.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TRAY_REATTACH as usize, reattach_s.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TRAY_POWEROFF as usize, pwr_s.as_ptr());
@@ -785,7 +797,7 @@ mod imp {
         let h_title = make_label(
             hwnd,
             h_inst,
-            "DualSense Bridge  —  Windows Driver Settings",
+            &format!("DualSense Bridge v{APP_VERSION}  —  Windows Driver Settings"),
             20,
             12,
             600,
@@ -832,9 +844,10 @@ mod imp {
         ]);
         st.muted_labels.extend_from_slice(&[st.lbl_stats, st.lbl_deps, st.lbl_status]);
 
-        // --- Tab Bar (Settings | Hardware Test) ---
+        // --- Tab Bar (Settings | Hardware Test | Check Updates) ---
         make_button(hwnd, h_inst, ID_TAB_SETTINGS, "Settings", 20, 176, 136, 26, st.font_section);
         make_button(hwnd, h_inst, ID_TAB_TEST, "Hardware Test", 162, 176, 148, 26, st.font_section);
+        make_button(hwnd, h_inst, ID_BTN_CHECK_UPDATE, "Check Updates", 494, 176, 126, 26, st.font_small);
 
         // =========================================================================
         // TAB 0: Settings (Bridge & Connection + HD Haptics & Controller Audio)
@@ -1278,6 +1291,167 @@ mod imp {
         });
     }
 
+    fn spawn_update_check(hwnd: Hwnd, mgr: Arc<BridgeManager>, silent_if_current: bool) {
+        if UPDATE_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if !silent_if_current {
+                mgr.push_log("Update check is already running...".into());
+            }
+            return;
+        }
+        let hwnd_raw = hwnd as usize;
+        std::thread::spawn(move || {
+            if !silent_if_current {
+                mgr.push_log(format!("Checking GitHub for updates (current v{APP_VERSION})..."));
+            }
+            let title = wide("DualSense Bridge — GitHub Updater");
+            match check_for_updates() {
+                Ok(UpdateCheckOutcome::UpdateAvailable { current, release }) => {
+                    mgr.push_log(format!(
+                        "Update available: v{} (current v{})",
+                        release.version, current
+                    ));
+                    let notes_preview: String = release
+                        .notes
+                        .lines()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let action_line = if release.installer_url.is_some() {
+                        "Download and run the in-place Windows updater now?"
+                    } else {
+                        "Open the GitHub release page to download it now?"
+                    };
+                    let msg = if notes_preview.trim().is_empty() {
+                        format!(
+                            "A new version of DualSense Bridge is available!\n\n\
+                             Current version: v{current}\n\
+                             Latest version:  v{}\n\n\
+                             {action_line}",
+                            release.version
+                        )
+                    } else {
+                        format!(
+                            "A new version of DualSense Bridge is available!\n\n\
+                             Current version: v{current}\n\
+                             Latest version:  v{}\n\n\
+                             Release notes:\n{notes_preview}\n\n\
+                             {action_line}",
+                            release.version
+                        )
+                    };
+                    let w_msg = wide(&msg);
+                    let choice = unsafe {
+                        MessageBoxW(
+                            hwnd_raw as Hwnd,
+                            w_msg.as_ptr(),
+                            title.as_ptr(),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        )
+                    };
+                    if choice == IDYES {
+                        if release.installer_url.is_some() {
+                            mgr.push_log(format!("Downloading DualSenseBridge v{}...", release.version));
+                            let last_pct = std::sync::atomic::AtomicU64::new(0);
+                            let mgr_prog = Arc::clone(&mgr);
+                            let ver_lbl = release.version.clone();
+                            match download_and_launch_installer(&release, move |dl, total| {
+                                let step = if total > 0 { (dl * 20) / total } else { dl / (2 * 1024 * 1024) };
+                                if step > last_pct.load(Ordering::Relaxed) {
+                                    last_pct.store(step, Ordering::Relaxed);
+                                    let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                                    if total > 0 {
+                                        let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                        mgr_prog.push_log(format!(
+                                            "Downloading v{ver_lbl}: {dl_mb:.1} / {tot_mb:.1} MB..."
+                                        ));
+                                    } else {
+                                        mgr_prog.push_log(format!(
+                                            "Downloading v{ver_lbl}: {dl_mb:.1} MB..."
+                                        ));
+                                    }
+                                }
+                            }) {
+                                Ok(_) => {
+                                    mgr.push_log(format!(
+                                        "Updater v{} launched — closing app to apply update...",
+                                        release.version
+                                    ));
+                                    unsafe {
+                                        PostMessageW(hwnd_raw as Hwnd, WM_QUIT_FOR_UPDATE, 0, 0);
+                                    }
+                                }
+                                Err(e) => {
+                                    mgr.push_log(format!("Update failed: {e}"));
+                                    let w_err = wide(&format!("Update download failed:\n{e}"));
+                                    unsafe {
+                                        MessageBoxW(
+                                            hwnd_raw as Hwnd,
+                                            w_err.as_ptr(),
+                                            title.as_ptr(),
+                                            MB_OK | MB_ICONWARNING,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            open_url_in_browser(&release.html_url);
+                        }
+                    }
+                }
+                Ok(UpdateCheckOutcome::UpToDate { current, latest }) => {
+                    mgr.push_log(format!("Up to date (v{current}, latest v{latest})"));
+                    if !silent_if_current {
+                        let w_msg = wide(&format!(
+                            "You are running the latest version of DualSense Bridge (v{current})."
+                        ));
+                        unsafe {
+                            MessageBoxW(
+                                hwnd_raw as Hwnd,
+                                w_msg.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                }
+                Ok(UpdateCheckOutcome::NoReleasesYet { current }) => {
+                    mgr.push_log(format!("Running v{current} (no newer GitHub release yet)"));
+                    if !silent_if_current {
+                        let w_msg = wide(&format!(
+                            "Running DualSense Bridge v{current}.\nNo newer GitHub release is published yet."
+                        ));
+                        unsafe {
+                            MessageBoxW(
+                                hwnd_raw as Hwnd,
+                                w_msg.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !silent_if_current {
+                        mgr.push_log(format!("Update check failed: {e}"));
+                        let w_err = wide(&format!("Could not check GitHub for updates:\n{e}"));
+                        unsafe {
+                            MessageBoxW(
+                                hwnd_raw as Hwnd,
+                                w_err.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
+                    }
+                }
+            }
+            UPDATE_BUSY.store(false, Ordering::SeqCst);
+        });
+    }
+
     unsafe fn is_checked(hwnd: Hwnd, id: u16) -> bool {
         let ctrl = GetDlgItem(hwnd, id as i32);
         SendMessageW(ctrl, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
@@ -1519,6 +1693,9 @@ mod imp {
                         ID_BTN_INSTALL_DEPS | ID_TRAY_INSTALL_DEPS => {
                             spawn_driver_install(hwnd, Arc::clone(&st.mgr));
                         }
+                        ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
+                            spawn_update_check(hwnd, Arc::clone(&st.mgr), false);
+                        }
                         ID_BTN_REATTACH | ID_TRAY_REATTACH => {
                             let mgr = Arc::clone(&st.mgr);
                             std::thread::spawn(move || {
@@ -1558,6 +1735,10 @@ mod imp {
             }
             WM_SHOW_EXISTING => {
                 restore_and_focus_window(hwnd, ptr.as_ref());
+                0
+            }
+            WM_QUIT_FOR_UPDATE => {
+                DestroyWindow(hwnd);
                 0
             }
             WM_TRAYICON => {
@@ -1636,7 +1817,7 @@ mod imp {
 
             let h_inst = GetModuleHandleW(null());
             let class_name = wide("DualSenseBridgeWinSettingsWnd");
-            let title = wide("DualSense Bridge — Windows Settings");
+            let title = wide(&format!("DualSense Bridge v{APP_VERSION} — Windows Settings"));
 
             let state = Box::new(UiState::new(mgr, h_inst));
             let bg_brush = state.bg_brush;
@@ -1717,6 +1898,19 @@ mod imp {
             }
 
             SetTimer(hwnd, TIMER_REFRESH_ID, 500, null());
+
+            // Silent background update check on launch (only prompts if a newer GitHub release exists)
+            {
+                let st = &*state_ptr;
+                if st.mgr.settings().auto_check_updates {
+                    let mgr_upd = Arc::clone(&st.mgr);
+                    let hwnd_raw = hwnd as usize;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        spawn_update_check(hwnd_raw as Hwnd, mgr_upd, true);
+                    });
+                }
+            }
 
             if !start_minimized {
                 ShowWindow(hwnd, SW_SHOW);

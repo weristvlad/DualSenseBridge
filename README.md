@@ -16,6 +16,7 @@ Windows games that use Sony's native PC controller SDK (`libScePad`) normally re
 - **Gyro, Accelerometer & Touchpad** — factory IMU calibration (`0x05`) and 2-finger capacitive touchpad
 - **Lightbar & Player LEDs** — game-native dynamic RGB, battery gradient, or static color
 - **Minimal Native Win32 UI** — Dark-Mode Settings, System Tray icon (click to open), and a 2D Hardware Test tab (buttons, sticks, triggers, sound & haptics)
+- **Built-in GitHub Auto-Updater** — checks GitHub Releases automatically (or via **Check Updates** / Tray menu), downloads `DualSenseBridge-Setup-x64.exe`, and updates in-place
 
 ## Quick Start (Windows)
 
@@ -59,11 +60,26 @@ cargo run -p dualsense-win -- --selftest
   ./scripts/windows/build-installer-macos.sh
   ```
 
+## Versioning & Releases
+
+Project version is tracked centrally in `VERSION`, `Cargo.toml` (`[workspace.package]`), `crates/dualsense-installer/Cargo.toml`, and `CHANGELOG.md`.
+
+```bash
+# Bump version across the workspace & installer
+./scripts/bump-version.sh 0.2.0
+
+# Tag and push — GitHub Actions automatically builds & publishes DualSenseBridge-Setup-x64.exe
+git commit -am "Release v0.2.0"
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
 ## Credits & Protocol References
 
-Built on protocol research and open-source drivers from the community:
+Built on protocol research and open-source tools from the community:
 - [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle)
 - [yyusvf/ds5-bt-haptics](https://github.com/yyusvf/ds5-bt-haptics)
 - [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2)
 - [nefarius/HidHide](https://github.com/nefarius/HidHide)
 - [xiph/opus](https://github.com/xiph/opus)
+- [dualshock-tools/dualshock-tools.github.io](https://github.com/dualshock-tools/dualshock-tools.github.io) (DualSense controller SVG vector, MIT License)

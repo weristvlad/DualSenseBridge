@@ -668,7 +668,8 @@ impl BridgeManager {
         res
     }
 
-    fn push_log(&self, msg: String) {
+    #[allow(dead_code)]
+    pub fn push_log(&self, msg: String) {
         if let Ok(mut g) = self.shared.lock() {
             g.last_status = msg.clone();
             g.log_ring.push_back(msg);

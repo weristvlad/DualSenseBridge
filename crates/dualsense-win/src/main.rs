@@ -4,13 +4,15 @@
 )]
 
 //! DualSenseBridge — Native Windows DualSense Bluetooth -> Virtual Composite USB Driver-App.
-//! Pure settings + system tray utility (no games) designed for Death Stranding 2 & Sony `libScePad` games.
+//! Minimalistic settings, hardware test, and system tray utility for native `libScePad` games.
 
 mod bridge;
 mod config;
 mod opus_dyn;
 mod pad_canvas_win32;
+mod pad_vector_data;
 mod ui_win32;
+mod updater;
 mod win_hid;
 mod win_system;
 
@@ -50,7 +52,7 @@ fn attach_parent_console_if_cli() {}
 
 fn print_help() {
     println!(
-        "DualSenseBridge — Windows Bluetooth DualSense -> Virtual USB Driver\n\
+        "DualSenseBridge v{} — Windows Bluetooth DualSense -> Virtual USB Driver\n\
          \n\
          Usage:\n\
          \tDualSenseBridge.exe                 Launch Settings window & System Tray\n\
@@ -58,7 +60,9 @@ fn print_help() {
          \tDualSenseBridge.exe --install-deps  Auto-install missing usbip-win2 & HidHide drivers\n\
          \tDualSenseBridge.exe --cli           Run headless in terminal with live telemetry\n\
          \tDualSenseBridge.exe --selftest      Verify USB/IP, DualSense protocol & dependencies\n\
-         \tDualSenseBridge.exe --help          Show this help\n"
+         \tDualSenseBridge.exe --version       Print version\n\
+         \tDualSenseBridge.exe --help          Show this help\n",
+        updater::APP_VERSION
     );
 }
 
@@ -230,13 +234,19 @@ fn run_cli(mgr: Arc<BridgeManager>) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_help = args.iter().any(|a| a == "--help" || a == "-h");
+    let is_version = args.iter().any(|a| a == "--version" || a == "-V");
     let is_selftest = args.iter().any(|a| a == "--selftest");
     let is_install_deps = args.iter().any(|a| a == "--install-deps");
     let is_cli = args.iter().any(|a| a == "--cli" || a == "--headless");
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
-    if is_help || is_selftest || is_install_deps || is_cli {
+    if is_help || is_version || is_selftest || is_install_deps || is_cli {
         attach_parent_console_if_cli();
+    }
+
+    if is_version {
+        println!("DualSenseBridge v{}", updater::APP_VERSION);
+        return;
     }
 
     if is_help {

@@ -557,7 +557,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             uninstall_ps1.display()
         );
         reg_set_sz(HKEY_LOCAL_MACHINE, uninst_key, "DisplayName", "DualSense Bridge");
-        reg_set_sz(HKEY_LOCAL_MACHINE, uninst_key, "DisplayVersion", "0.2.1");
+        reg_set_sz(HKEY_LOCAL_MACHINE, uninst_key, "DisplayVersion", env!("CARGO_PKG_VERSION"));
         reg_set_sz(HKEY_LOCAL_MACHINE, uninst_key, "Publisher", "DualSense Bridge");
         reg_set_sz(
             HKEY_LOCAL_MACHINE,
@@ -1231,7 +1231,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
 
             let h_inst = GetModuleHandleW(null());
             let class_name = wide("DualSenseBridgeSetupWizard");
-            let title = wide("DualSense Bridge Setup");
+            let title = wide(&format!("DualSense Bridge Setup v{}", env!("CARGO_PKG_VERSION")));
 
             let state = Box::new(UiState::new(h_inst));
             let bg_brush = state.bg_brush;

@@ -1,6 +1,9 @@
-//! Flicker-free double-buffered Win32 GDI 2D DualSense controller diagram.
-//! Renders a crisp top-down DualSense silhouette with live button illumination,
-//! analog L2/R2 fill bars, live 2D stick deflection, L3/R3 rings, and 2-finger touchpad tracking.
+//! Flicker-free double-buffered Win32 GDI+ (`gdiplus.dll`) 2D DualSense controller diagram.
+//!
+//! Renders the authentic MIT-licensed `dualshock-tools` DualSense SVG vector with full
+//! anti-aliasing (`SmoothingModeHighQuality`), live button illumination, curved analog
+//! L2/R2 fill meters + adaptive-force badges, live 2D stick deflection inside recessed
+//! wells, L3/R3 click rings, hardware mic-mute indicator, and 2-finger touchpad tracking.
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -8,10 +11,13 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::Once;
 
     use dualsense_core::reports::DualSenseInput;
 
     use crate::bridge::format_pressed_buttons;
+    use crate::pad_vector_data as vec_data;
+    use crate::pad_vector_data::VecCmd;
 
     pub type Hwnd = *mut c_void;
     pub type Hinstance = *mut c_void;
@@ -25,6 +31,12 @@ mod imp {
     type Lparam = isize;
     type Lresult = isize;
 
+    // GDI+ opaque handles
+    type GpGraphics = *mut c_void;
+    type GpPath = *mut c_void;
+    type GpBrush = *mut c_void;
+    type GpPen = *mut c_void;
+
     const WS_CHILD: u32 = 0x4000_0000;
     const WM_PAINT: u32 = 0x000F;
     const WM_ERASEBKGND: u32 = 0x0014;
@@ -35,10 +47,10 @@ mod imp {
     const PS_SOLID: i32 = 0;
     const SRCCOPY: u32 = 0x00CC_0020;
     const TRANSPARENT: i32 = 1;
-    const DT_CENTER: u32 = 0x0001;
+    const DT_LEFT: u32 = 0x0000;
+    const DT_RIGHT: u32 = 0x0002;
     const DT_VCENTER: u32 = 0x0004;
     const DT_SINGLELINE: u32 = 0x0020;
-    const DT_LEFT: u32 = 0x0000;
     const DT_END_ELLIPSIS: u32 = 0x8000;
     const FW_NORMAL: i32 = 400;
     const FW_BOLD: i32 = 700;
@@ -46,36 +58,93 @@ mod imp {
     const CLEARTYPE_QUALITY: u32 = 5;
     const DEFAULT_PITCH: u32 = 0;
 
-    // GDI COLORREF is 0x00BBGGRR
-    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    // GDI+ enums (verified against Windows/MinGW gdiplusenums.h)
+    const FILL_MODE_ALTERNATE: i32 = 0;
+    const SMOOTHING_MODE_HIGH_QUALITY: i32 = 2;
+    const PIXEL_OFFSET_MODE_HIGH_QUALITY: i32 = 2;
+    const COMBINE_MODE_REPLACE: i32 = 0;
+    const MATRIX_ORDER_PREPEND: i32 = 0;
+    const UNIT_WORLD: i32 = 0;
+    const LINE_CAP_ROUND: i32 = 2;
+    const LINE_JOIN_ROUND: i32 = 2;
+
+    /// GDI `COLORREF` is `0x00BBGGRR`.
+    const fn gdi_rgb(r: u8, g: u8, b: u8) -> u32 {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 
-    const COL_CANVAS_BG: u32 = rgb(22, 25, 32);
-    const COL_BORDER: u32 = rgb(52, 60, 74);
-    const COL_SHELL_WHITE: u32 = rgb(224, 229, 238);
-    const COL_SHELL_SHADE: u32 = rgb(196, 204, 218);
-    const COL_SHELL_STROKE: u32 = rgb(120, 130, 148);
-    const COL_CHIN_DARK: u32 = rgb(34, 38, 46);
-    const COL_BTN_IDLE: u32 = rgb(50, 56, 68);
-    const COL_BTN_STROKE: u32 = rgb(82, 92, 110);
+    /// GDI+ `ARGB` is `0xAARRGGBB`.
+    const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+
+    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        argb(255, r, g, b)
+    }
+
+    // Palette matching Windows 11 Dark Mode card + iconic two-tone PS5 DualSense
+    const GDI_CANVAS_BG: u32 = gdi_rgb(22, 25, 32);
+    const GDI_BORDER: u32 = gdi_rgb(52, 60, 74);
+    const GDI_DIVIDER: u32 = gdi_rgb(39, 46, 59);
+    const GDI_TEXT_LIGHT: u32 = gdi_rgb(228, 235, 245);
+    const GDI_TEXT_MUTED: u32 = gdi_rgb(142, 162, 190);
+    const GDI_TEXT_ACCENT: u32 = gdi_rgb(56, 160, 255);
+    const GDI_TEXT_FORCE: u32 = gdi_rgb(255, 164, 52);
+
+    const COL_BODY_BASE: u32 = rgb(32, 37, 48);
+    const COL_SHELL_WHITE: u32 = rgb(230, 235, 243);
+    const COL_CHIN_DARK: u32 = rgb(34, 39, 50);
+    const COL_BODY_CONTOUR: u32 = rgb(88, 99, 119);
+
+    const COL_TRIGGER_IDLE: u32 = rgb(39, 45, 56);
+    const COL_TRIGGER_OUTLINE: u32 = rgb(93, 104, 125);
+    const COL_BUMPER_IDLE: u32 = rgb(43, 50, 64);
+    const COL_BUMPER_OUTLINE: u32 = rgb(107, 119, 142);
+
+    const COL_TP_IDLE: u32 = rgb(207, 214, 227);
+    const COL_TP_LIGHTBAR: u32 = rgb(47, 140, 255);
+    const COL_TP_CLICK: u32 = rgb(56, 160, 255);
+    const COL_TP_CLICK_OUTLINE: u32 = rgb(144, 212, 255);
+
+    const COL_BTN_LIGHT_IDLE: u32 = rgb(212, 219, 230);
+    const COL_BTN_LIGHT_OUTLINE: u32 = rgb(112, 124, 146);
+    const COL_BTN_DARK_IDLE: u32 = rgb(47, 54, 69);
+    const COL_BTN_DARK_OUTLINE: u32 = rgb(122, 135, 158);
+
     const COL_ACTIVE: u32 = rgb(56, 160, 255);
-    const COL_ACTIVE_GLOW: u32 = rgb(120, 210, 255);
+    const COL_ACTIVE_OUTLINE: u32 = rgb(140, 212, 255);
+    const COL_FORCE_AMBER: u32 = rgb(255, 157, 46);
+    const COL_FORCE_OUTLINE: u32 = rgb(255, 206, 128);
+    const COL_MUTE_HW: u32 = rgb(217, 130, 43);
+    const COL_MUTE_PRESS: u32 = rgb(255, 175, 55);
+
+    const COL_WELL_BG: u32 = rgb(20, 24, 33);
+    const COL_WELL_RING: u32 = rgb(74, 84, 104);
+    const COL_WELL_GUIDE: u32 = rgb(42, 49, 64);
+    const COL_STICK_IDLE: u32 = rgb(46, 52, 66);
+    const COL_STICK_MOVED: u32 = rgb(59, 91, 133);
+    const COL_STICK_OUTLINE_IDLE: u32 = rgb(110, 122, 144);
+
+    const COL_SPEAKER_DOT: u32 = rgb(94, 106, 128);
     const COL_TOUCH_DOT1: u32 = rgb(60, 230, 255);
     const COL_TOUCH_DOT2: u32 = rgb(255, 180, 60);
-    const COL_TEXT_LIGHT: u32 = rgb(235, 240, 248);
-    const COL_TEXT_MUTED: u32 = rgb(155, 168, 188);
-    const COL_TEXT_DARK: u32 = rgb(28, 32, 40);
+    const COL_WHITE: u32 = rgb(255, 255, 255);
 
-    const COL_TRIANGLE: u32 = rgb(78, 215, 170);
-    const COL_CIRCLE: u32 = rgb(255, 105, 105);
-    const COL_CROSS: u32 = rgb(120, 168, 255);
-    const COL_SQUARE: u32 = rgb(230, 135, 215);
+    const COL_TRIANGLE: u32 = rgb(56, 207, 160);
+    const COL_CIRCLE: u32 = rgb(245, 101, 101);
+    const COL_CROSS: u32 = rgb(79, 155, 255);
+    const COL_SQUARE: u32 = rgb(222, 120, 206);
 
     #[repr(C)]
     struct Point {
         x: i32,
         y: i32,
+    }
+
+    #[repr(C)]
+    struct PointF {
+        x: f32,
+        y: f32,
     }
 
     #[repr(C)]
@@ -110,6 +179,14 @@ mod imp {
         lpsz_menu_name: *const u16,
         lpsz_class_name: *const u16,
         h_icon_sm: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: *const c_void,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
     }
 
     #[link(name = "user32")]
@@ -175,8 +252,6 @@ mod imp {
             width: i32,
             height: i32,
         ) -> i32;
-        fn Ellipse(hdc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-        fn Polygon(hdc: Hdc, apt: *const Point, cpt: i32) -> i32;
         fn MoveToEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
         fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
         fn SetTextColor(hdc: Hdc, color: u32) -> u32;
@@ -199,34 +274,393 @@ mod imp {
         ) -> Hfont;
     }
 
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdipCreateFromHDC(hdc: Hdc, graphics: *mut GpGraphics) -> i32;
+        fn GdipDeleteGraphics(graphics: GpGraphics) -> i32;
+        fn GdipSetSmoothingMode(graphics: GpGraphics, mode: i32) -> i32;
+        fn GdipSetPixelOffsetMode(graphics: GpGraphics, mode: i32) -> i32;
+        fn GdipTranslateWorldTransform(
+            graphics: GpGraphics,
+            dx: f32,
+            dy: f32,
+            order: i32,
+        ) -> i32;
+        fn GdipScaleWorldTransform(graphics: GpGraphics, sx: f32, sy: f32, order: i32) -> i32;
+        fn GdipSaveGraphics(graphics: GpGraphics, state: *mut u32) -> i32;
+        fn GdipRestoreGraphics(graphics: GpGraphics, state: u32) -> i32;
+        fn GdipSetClipPath(graphics: GpGraphics, path: GpPath, combine_mode: i32) -> i32;
+        fn GdipResetClip(graphics: GpGraphics) -> i32;
+        fn GdipCreatePath(fill_mode: i32, path: *mut GpPath) -> i32;
+        fn GdipDeletePath(path: GpPath) -> i32;
+        fn GdipStartPathFigure(path: GpPath) -> i32;
+        fn GdipClosePathFigure(path: GpPath) -> i32;
+        fn GdipAddPathLine(path: GpPath, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
+        fn GdipAddPathBezier(
+            path: GpPath,
+            x1: f32,
+            y1: f32,
+            x2: f32,
+            y2: f32,
+            x3: f32,
+            y3: f32,
+            x4: f32,
+            y4: f32,
+        ) -> i32;
+        fn GdipCreateSolidFill(color: u32, brush: *mut GpBrush) -> i32;
+        fn GdipDeleteBrush(brush: GpBrush) -> i32;
+        fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut GpPen) -> i32;
+        fn GdipDeletePen(pen: GpPen) -> i32;
+        fn GdipSetPenStartCap(pen: GpPen, cap: i32) -> i32;
+        fn GdipSetPenEndCap(pen: GpPen, cap: i32) -> i32;
+        fn GdipSetPenLineJoin(pen: GpPen, join: i32) -> i32;
+        fn GdipFillPath(graphics: GpGraphics, brush: GpBrush, path: GpPath) -> i32;
+        fn GdipFillRectangle(
+            graphics: GpGraphics,
+            brush: GpBrush,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        ) -> i32;
+        fn GdipFillEllipse(
+            graphics: GpGraphics,
+            brush: GpBrush,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        ) -> i32;
+        fn GdipDrawEllipse(
+            graphics: GpGraphics,
+            pen: GpPen,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        ) -> i32;
+        fn GdipDrawRectangle(
+            graphics: GpGraphics,
+            pen: GpPen,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        ) -> i32;
+        fn GdipDrawLine(
+            graphics: GpGraphics,
+            pen: GpPen,
+            x1: f32,
+            y1: f32,
+            x2: f32,
+            y2: f32,
+        ) -> i32;
+        fn GdipDrawPolygon(
+            graphics: GpGraphics,
+            pen: GpPen,
+            points: *const PointF,
+            count: i32,
+        ) -> i32;
+    }
+
+    static GDIPLUS_INIT: Once = Once::new();
+
+    fn ensure_gdiplus_started() {
+        GDIPLUS_INIT.call_once(|| {
+            let mut token: usize = 0;
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: null(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            unsafe {
+                let _ = GdiplusStartup(&mut token, &input, null_mut());
+            }
+        });
+    }
+
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn build_path(cmds: &[VecCmd]) -> GpPath {
+        let mut path: GpPath = null_mut();
+        if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+            return null_mut();
+        }
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        for &cmd in cmds {
+            match cmd {
+                VecCmd::M(x, y) => {
+                    GdipStartPathFigure(path);
+                    cx = x;
+                    cy = y;
+                    sx = x;
+                    sy = y;
+                }
+                VecCmd::L(x, y) => {
+                    GdipAddPathLine(path, cx, cy, x, y);
+                    cx = x;
+                    cy = y;
+                }
+                VecCmd::C(x1, y1, x2, y2, x, y) => {
+                    GdipAddPathBezier(path, cx, cy, x1, y1, x2, y2, x, y);
+                    cx = x;
+                    cy = y;
+                }
+                VecCmd::Z => {
+                    GdipClosePathFigure(path);
+                    cx = sx;
+                    cy = sy;
+                }
+            }
+        }
+        path
+    }
+
+    unsafe fn delete_path(p: GpPath) {
+        if !p.is_null() {
+            GdipDeletePath(p);
+        }
+    }
+
+    /// Cached GDI+ `GpPath` handles built once per canvas for zero-allocation 60 FPS painting.
+    struct PadPaths {
+        body_outer: GpPath,
+        body_left_shell: GpPath,
+        body_center_chin: GpPath,
+        body_right_shell: GpPath,
+        body_contour: GpPath,
+        l3_well: GpPath,
+        l3_surround: GpPath,
+        r3_well: GpPath,
+        r3_surround: GpPath,
+        trackpad_infill: GpPath,
+        trackpad_outline: GpPath,
+        l1_infill: GpPath,
+        l1_outline: GpPath,
+        r1_infill: GpPath,
+        r1_outline: GpPath,
+        l2_infill: GpPath,
+        l2_outline: GpPath,
+        r2_infill: GpPath,
+        r2_outline: GpPath,
+        up_infill: GpPath,
+        up_outline: GpPath,
+        down_infill: GpPath,
+        down_outline: GpPath,
+        left_infill: GpPath,
+        left_outline: GpPath,
+        right_infill: GpPath,
+        right_outline: GpPath,
+        triangle_infill: GpPath,
+        triangle_outline: GpPath,
+        circle_infill: GpPath,
+        circle_outline: GpPath,
+        cross_infill: GpPath,
+        cross_outline: GpPath,
+        square_infill: GpPath,
+        square_outline: GpPath,
+        create_infill: GpPath,
+        create_outline: GpPath,
+        options_infill: GpPath,
+        options_outline: GpPath,
+        ps_infill: GpPath,
+        ps_outline: GpPath,
+        mute_infill: GpPath,
+        mute_outline: GpPath,
+        l3_infill: GpPath,
+        l3_outline: GpPath,
+        r3_infill: GpPath,
+        r3_outline: GpPath,
+    }
+
+    impl PadPaths {
+        unsafe fn new() -> Self {
+            Self {
+                body_outer: build_path(vec_data::BODY_OUTER),
+                body_left_shell: build_path(vec_data::BODY_LEFT_SHELL),
+                body_center_chin: build_path(vec_data::BODY_CENTER_CHIN),
+                body_right_shell: build_path(vec_data::BODY_RIGHT_SHELL),
+                body_contour: build_path(vec_data::BODY_CONTOUR),
+                l3_well: build_path(vec_data::L3_WELL),
+                l3_surround: build_path(vec_data::L3_SURROUND),
+                r3_well: build_path(vec_data::R3_WELL),
+                r3_surround: build_path(vec_data::R3_SURROUND),
+                trackpad_infill: build_path(vec_data::TRACKPAD_INFILL),
+                trackpad_outline: build_path(vec_data::TRACKPAD_OUTLINE),
+                l1_infill: build_path(vec_data::L1_INFILL),
+                l1_outline: build_path(vec_data::L1_OUTLINE),
+                r1_infill: build_path(vec_data::R1_INFILL),
+                r1_outline: build_path(vec_data::R1_OUTLINE),
+                l2_infill: build_path(vec_data::L2_INFILL),
+                l2_outline: build_path(vec_data::L2_OUTLINE),
+                r2_infill: build_path(vec_data::R2_INFILL),
+                r2_outline: build_path(vec_data::R2_OUTLINE),
+                up_infill: build_path(vec_data::UP_INFILL),
+                up_outline: build_path(vec_data::UP_OUTLINE),
+                down_infill: build_path(vec_data::DOWN_INFILL),
+                down_outline: build_path(vec_data::DOWN_OUTLINE),
+                left_infill: build_path(vec_data::LEFT_INFILL),
+                left_outline: build_path(vec_data::LEFT_OUTLINE),
+                right_infill: build_path(vec_data::RIGHT_INFILL),
+                right_outline: build_path(vec_data::RIGHT_OUTLINE),
+                triangle_infill: build_path(vec_data::TRIANGLE_INFILL),
+                triangle_outline: build_path(vec_data::TRIANGLE_OUTLINE),
+                circle_infill: build_path(vec_data::CIRCLE_INFILL),
+                circle_outline: build_path(vec_data::CIRCLE_OUTLINE),
+                cross_infill: build_path(vec_data::CROSS_INFILL),
+                cross_outline: build_path(vec_data::CROSS_OUTLINE),
+                square_infill: build_path(vec_data::SQUARE_INFILL),
+                square_outline: build_path(vec_data::SQUARE_OUTLINE),
+                create_infill: build_path(vec_data::CREATE_INFILL),
+                create_outline: build_path(vec_data::CREATE_OUTLINE),
+                options_infill: build_path(vec_data::OPTIONS_INFILL),
+                options_outline: build_path(vec_data::OPTIONS_OUTLINE),
+                ps_infill: build_path(vec_data::PS_INFILL),
+                ps_outline: build_path(vec_data::PS_OUTLINE),
+                mute_infill: build_path(vec_data::MUTE_INFILL),
+                mute_outline: build_path(vec_data::MUTE_OUTLINE),
+                l3_infill: build_path(vec_data::L3_INFILL),
+                l3_outline: build_path(vec_data::L3_OUTLINE),
+                r3_infill: build_path(vec_data::R3_INFILL),
+                r3_outline: build_path(vec_data::R3_OUTLINE),
+            }
+        }
+    }
+
+    impl Drop for PadPaths {
+        fn drop(&mut self) {
+            unsafe {
+                delete_path(self.body_outer);
+                delete_path(self.body_left_shell);
+                delete_path(self.body_center_chin);
+                delete_path(self.body_right_shell);
+                delete_path(self.body_contour);
+                delete_path(self.l3_well);
+                delete_path(self.l3_surround);
+                delete_path(self.r3_well);
+                delete_path(self.r3_surround);
+                delete_path(self.trackpad_infill);
+                delete_path(self.trackpad_outline);
+                delete_path(self.l1_infill);
+                delete_path(self.l1_outline);
+                delete_path(self.r1_infill);
+                delete_path(self.r1_outline);
+                delete_path(self.l2_infill);
+                delete_path(self.l2_outline);
+                delete_path(self.r2_infill);
+                delete_path(self.r2_outline);
+                delete_path(self.up_infill);
+                delete_path(self.up_outline);
+                delete_path(self.down_infill);
+                delete_path(self.down_outline);
+                delete_path(self.left_infill);
+                delete_path(self.left_outline);
+                delete_path(self.right_infill);
+                delete_path(self.right_outline);
+                delete_path(self.triangle_infill);
+                delete_path(self.triangle_outline);
+                delete_path(self.circle_infill);
+                delete_path(self.circle_outline);
+                delete_path(self.cross_infill);
+                delete_path(self.cross_outline);
+                delete_path(self.square_infill);
+                delete_path(self.square_outline);
+                delete_path(self.create_infill);
+                delete_path(self.create_outline);
+                delete_path(self.options_infill);
+                delete_path(self.options_outline);
+                delete_path(self.ps_infill);
+                delete_path(self.ps_outline);
+                delete_path(self.mute_infill);
+                delete_path(self.mute_outline);
+                delete_path(self.l3_infill);
+                delete_path(self.l3_outline);
+                delete_path(self.r3_infill);
+                delete_path(self.r3_outline);
+            }
+        }
     }
 
     struct CanvasState {
         input: DualSenseInput,
         connected: bool,
-        font_small: Hfont,
-        font_bold: Hfont,
+        font_label: Hfont,
+        font_value: Hfont,
+        font_big: Hfont,
+        paths: PadPaths,
     }
 
     impl CanvasState {
         fn new() -> Self {
+            ensure_gdiplus_started();
             unsafe {
                 let face = wide("Segoe UI");
-                let font_small = CreateFontW(
-                    -12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
+                let font_label = CreateFontW(
+                    -11,
+                    0,
+                    0,
+                    0,
+                    FW_BOLD,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH,
+                    face.as_ptr(),
                 );
-                let font_bold = CreateFontW(
-                    -12, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
+                let font_value = CreateFontW(
+                    -12,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH,
+                    face.as_ptr(),
+                );
+                let font_big = CreateFontW(
+                    -17,
+                    0,
+                    0,
+                    0,
+                    FW_BOLD,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH,
+                    face.as_ptr(),
                 );
                 Self {
                     input: DualSenseInput::default(),
                     connected: false,
-                    font_small,
-                    font_bold,
+                    font_label,
+                    font_value,
+                    font_big,
+                    paths: PadPaths::new(),
                 }
             }
         }
@@ -235,67 +669,130 @@ mod imp {
     impl Drop for CanvasState {
         fn drop(&mut self) {
             unsafe {
-                DeleteObject(self.font_small);
-                DeleteObject(self.font_bold);
+                DeleteObject(self.font_label);
+                DeleteObject(self.font_value);
+                DeleteObject(self.font_big);
             }
         }
     }
 
-    unsafe fn draw_round_box(
-        hdc: Hdc,
-        x1: i32,
-        y1: i32,
-        x2: i32,
-        y2: i32,
-        r: i32,
-        fill: u32,
-        stroke: u32,
-        pen_w: i32,
+    unsafe fn fill_path_color(g: GpGraphics, path: GpPath, color: u32) {
+        if path.is_null() {
+            return;
+        }
+        let mut br: GpBrush = null_mut();
+        if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
+            GdipFillPath(g, br, path);
+            GdipDeleteBrush(br);
+        }
+    }
+
+    unsafe fn fill_circle(g: GpGraphics, cx: f32, cy: f32, r: f32, color: u32) {
+        let mut br: GpBrush = null_mut();
+        if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
+            GdipFillEllipse(g, br, cx - r, cy - r, r * 2.0, r * 2.0);
+            GdipDeleteBrush(br);
+        }
+    }
+
+    unsafe fn make_round_pen(color: u32, width: f32) -> GpPen {
+        let mut pen: GpPen = null_mut();
+        if GdipCreatePen1(color, width, UNIT_WORLD, &mut pen) == 0 && !pen.is_null() {
+            GdipSetPenStartCap(pen, LINE_CAP_ROUND);
+            GdipSetPenEndCap(pen, LINE_CAP_ROUND);
+            GdipSetPenLineJoin(pen, LINE_JOIN_ROUND);
+        }
+        pen
+    }
+
+    unsafe fn draw_trigger(
+        g: GpGraphics,
+        infill: GpPath,
+        outline: GpPath,
+        bb: [f32; 4],
+        val: u8,
+        digital: bool,
+        force_active: bool,
     ) {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, pen_w, stroke);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, x1, y1, x2, y2, r, r);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
+        fill_path_color(g, infill, COL_TRIGGER_IDLE);
+
+        let frac = if val > 0 {
+            (val as f32) / 255.0
+        } else if digital {
+            1.0
+        } else {
+            0.0
+        };
+        if frac > 0.01 && !infill.is_null() {
+            let fill_col = if force_active {
+                COL_FORCE_AMBER
+            } else {
+                COL_ACTIVE
+            };
+            let fh = (bb[3] - bb[1]) * frac;
+            let fy = bb[3] - fh;
+            let mut br: GpBrush = null_mut();
+            if GdipCreateSolidFill(fill_col, &mut br) == 0 && !br.is_null() {
+                GdipSetClipPath(g, infill, COMBINE_MODE_REPLACE);
+                GdipFillRectangle(g, br, bb[0] - 6.0, fy, (bb[2] - bb[0]) + 12.0, fh + 6.0);
+                GdipResetClip(g);
+                GdipDeleteBrush(br);
+            }
+        }
+
+        let outline_col = if force_active {
+            COL_FORCE_OUTLINE
+        } else if frac > 0.05 {
+            COL_ACTIVE_OUTLINE
+        } else {
+            COL_TRIGGER_OUTLINE
+        };
+        fill_path_color(g, outline, outline_col);
     }
 
-    unsafe fn draw_circle(
-        hdc: Hdc,
-        cx: i32,
-        cy: i32,
-        radius: i32,
-        fill: u32,
-        stroke: u32,
-        pen_w: i32,
-    ) {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, pen_w, stroke);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
+    unsafe fn draw_face_symbol(g: GpGraphics, kind: u8, cx: f32, cy: f32, color: u32) {
+        let r = 13.5f32;
+        let pen = make_round_pen(color, 5.2);
+        if pen.is_null() {
+            return;
+        }
+        match kind {
+            // Triangle
+            0 => {
+                let pts = [
+                    PointF { x: cx, y: cy - r },
+                    PointF {
+                        x: cx + r * 0.92,
+                        y: cy + r * 0.75,
+                    },
+                    PointF {
+                        x: cx - r * 0.92,
+                        y: cy + r * 0.75,
+                    },
+                ];
+                GdipDrawPolygon(g, pen, pts.as_ptr(), 3);
+            }
+            // Circle
+            1 => {
+                let cr = r * 0.88;
+                GdipDrawEllipse(g, pen, cx - cr, cy - cr, cr * 2.0, cr * 2.0);
+            }
+            // Cross
+            2 => {
+                let d = r * 0.78;
+                GdipDrawLine(g, pen, cx - d, cy - d, cx + d, cy + d);
+                GdipDrawLine(g, pen, cx + d, cy - d, cx - d, cy + d);
+            }
+            // Square
+            _ => {
+                let d = r * 0.78;
+                GdipDrawRectangle(g, pen, cx - d, cy - d, d * 2.0, d * 2.0);
+            }
+        }
+        GdipDeletePen(pen);
     }
 
-    unsafe fn draw_poly(hdc: Hdc, pts: &[Point], fill: u32, stroke: u32, pen_w: i32) {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, pen_w, stroke);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-
-    unsafe fn draw_centered_text(
+    unsafe fn draw_text_line(
         hdc: Hdc,
         text: &str,
         x1: i32,
@@ -304,6 +801,7 @@ mod imp {
         y2: i32,
         color: u32,
         font: Hfont,
+        flags: u32,
     ) {
         let old_f = SelectObject(hdc, font);
         SetTextColor(hdc, color);
@@ -315,13 +813,7 @@ mod imp {
             bottom: y2,
         };
         let w = wide(text);
-        DrawTextW(
-            hdc,
-            w.as_ptr(),
-            (w.len() - 1) as i32,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, flags);
         SelectObject(hdc, old_f);
     }
 
@@ -333,364 +825,527 @@ mod imp {
     unsafe fn paint_dualsense(hdc: Hdc, w: i32, h: i32, st: &CanvasState) {
         let inp = &st.input;
         let b = inp.buttons;
+        let p = &st.paths;
 
-        // Background + crisp card border
-        let bg = CreateSolidBrush(COL_CANVAS_BG);
+        // 1. Crisp Dark-Mode card background + rounded border via GDI
+        let bg_br = CreateSolidBrush(GDI_CANVAS_BG);
         let full = Rect {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        FillRect(hdc, &full, bg);
-        DeleteObject(bg);
-        draw_round_box(hdc, 0, 0, w, h, 10, COL_CANVAS_BG, COL_BORDER, 1);
+        FillRect(hdc, &full, bg_br);
+        let border_pen = CreatePen(PS_SOLID, 1, GDI_BORDER);
+        let old_br = SelectObject(hdc, bg_br);
+        let old_pen = SelectObject(hdc, border_pen);
+        RoundRect(hdc, 0, 0, w, h, 10, 10);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(bg_br);
+        DeleteObject(border_pen);
 
-        let cx = w / 2;
-        let cy = 122;
+        // Subtle divider above bottom status bar
+        let div_pen = CreatePen(PS_SOLID, 1, GDI_DIVIDER);
+        let old_p2 = SelectObject(hdc, div_pen);
+        MoveToEx(hdc, 12, h - 26, null_mut());
+        LineTo(hdc, w - 12, h - 26);
+        SelectObject(hdc, old_p2);
+        DeleteObject(div_pen);
 
-        // --- L2 & R2 Analog Trigger Bars (top outer shoulders) ---
-        let draw_trigger = |left_side: bool, val: u8, digital: bool, force_status: u8| {
-            let x1 = if left_side { cx - 182 } else { cx + 96 };
-            let x2 = x1 + 86;
-            let y1 = 14;
-            let y2 = 34;
-            let pct = (val as i32 * 100) / 255;
-            let active = val > 8 || digital;
-            let border = if force_status > 0 {
-                rgb(255, 175, 50)
-            } else if active {
-                COL_ACTIVE_GLOW
-            } else {
-                COL_BTN_STROKE
-            };
-            draw_round_box(hdc, x1, y1, x2, y2, 8, COL_BTN_IDLE, border, if active { 2 } else { 1 });
-            let fill_w = ((x2 - x1 - 4) * (val as i32)) / 255;
-            if fill_w > 2 {
-                draw_round_box(hdc, x1 + 2, y1 + 2, x1 + 2 + fill_w, y2 - 2, 6, COL_ACTIVE, COL_ACTIVE, 1);
-            }
-            let lbl = if left_side {
-                format!("L2 {}%", pct)
-            } else {
-                format!("R2 {}%", pct)
-            };
-            draw_centered_text(
-                hdc,
-                &lbl,
-                x1,
-                y1,
-                x2,
-                y2,
-                if active { rgb(255, 255, 255) } else { COL_TEXT_LIGHT },
-                st.font_bold,
+        // 2. Anti-aliased DualSense vector diagram via GDI+
+        let mut g: GpGraphics = null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) == 0 && !g.is_null() {
+            GdipSetSmoothingMode(g, SMOOTHING_MODE_HIGH_QUALITY);
+            GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HIGH_QUALITY);
+
+            let pad_top = 8.0f32;
+            let pad_bot = 28.0f32;
+            let avail_h = ((h as f32) - pad_top - pad_bot).max(40.0);
+            let avail_w = ((w as f32) - 24.0).max(40.0);
+            let scale = (avail_h / vec_data::VIEW_H).min(avail_w / vec_data::VIEW_W);
+            let draw_w = vec_data::VIEW_W * scale;
+            let draw_h = vec_data::VIEW_H * scale;
+            let ox = ((w as f32) - draw_w) * 0.5;
+            let oy = pad_top + (avail_h - draw_h) * 0.5;
+
+            GdipTranslateWorldTransform(g, ox, oy, MATRIX_ORDER_PREPEND);
+            GdipScaleWorldTransform(g, scale, scale, MATRIX_ORDER_PREPEND);
+
+            // --- L2 & R2 Analog Triggers ---
+            draw_trigger(
+                g,
+                p.l2_infill,
+                p.l2_outline,
+                vec_data::L2_RECT,
+                inp.l2,
+                btn(b, 6),
+                inp.l2_force_status > 0,
             );
-        };
-        draw_trigger(true, inp.l2, btn(b, 6), inp.l2_force_status);
-        draw_trigger(false, inp.r2, btn(b, 7), inp.r2_force_status);
+            draw_trigger(
+                g,
+                p.r2_infill,
+                p.r2_outline,
+                vec_data::R2_RECT,
+                inp.r2,
+                btn(b, 7),
+                inp.r2_force_status > 0,
+            );
 
-        // --- L1 & R1 Bumpers ---
-        let l1 = btn(b, 4);
-        let r1 = btn(b, 5);
-        draw_round_box(
-            hdc,
-            cx - 172,
-            39,
-            cx - 94,
-            56,
-            10,
-            if l1 { COL_ACTIVE } else { COL_BTN_IDLE },
-            if l1 { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-            if l1 { 2 } else { 1 },
-        );
-        draw_centered_text(hdc, "L1", cx - 172, 39, cx - 94, 56, COL_TEXT_LIGHT, st.font_bold);
+            // --- L1 & R1 Bumpers ---
+            let l1 = btn(b, 4);
+            let r1 = btn(b, 5);
+            fill_path_color(g, p.l1_infill, if l1 { COL_ACTIVE } else { COL_BUMPER_IDLE });
+            fill_path_color(
+                g,
+                p.l1_outline,
+                if l1 { COL_ACTIVE_OUTLINE } else { COL_BUMPER_OUTLINE },
+            );
+            fill_path_color(g, p.r1_infill, if r1 { COL_ACTIVE } else { COL_BUMPER_IDLE });
+            fill_path_color(
+                g,
+                p.r1_outline,
+                if r1 { COL_ACTIVE_OUTLINE } else { COL_BUMPER_OUTLINE },
+            );
 
-        draw_round_box(
-            hdc,
-            cx + 94,
-            39,
-            cx + 172,
-            56,
-            10,
-            if r1 { COL_ACTIVE } else { COL_BTN_IDLE },
-            if r1 { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-            if r1 { 2 } else { 1 },
-        );
-        draw_centered_text(hdc, "R1", cx + 94, 39, cx + 172, 56, COL_TEXT_LIGHT, st.font_bold);
+            // --- Iconic Two-Tone DualSense Body Silhouette ---
+            fill_path_color(g, p.body_outer, COL_BODY_BASE);
+            fill_path_color(g, p.body_left_shell, COL_SHELL_WHITE);
+            fill_path_color(g, p.body_right_shell, COL_SHELL_WHITE);
+            fill_path_color(g, p.body_center_chin, COL_CHIN_DARK);
+            fill_path_color(g, p.body_contour, COL_BODY_CONTOUR);
 
-        // --- DualSense Iconic Two-Tone Body Silhouette ---
-        // Left & Right ergonomic grips (white shell)
-        let left_grip = [
-            Point { x: cx - 180, y: cy - 52 },
-            Point { x: cx - 122, y: cy - 64 },
-            Point { x: cx - 96, y: cy + 28 },
-            Point { x: cx - 150, y: cy + 104 },
-            Point { x: cx - 190, y: cy + 92 },
-            Point { x: cx - 208, y: cy + 20 },
-        ];
-        draw_poly(hdc, &left_grip, COL_SHELL_WHITE, COL_SHELL_STROKE, 2);
+            // --- Touchpad + Lightbar Contour + 2-Finger Capacitive Dots ---
+            let tp_click = btn(b, 13);
+            fill_path_color(
+                g,
+                p.trackpad_infill,
+                if tp_click { COL_TP_CLICK } else { COL_TP_IDLE },
+            );
+            fill_path_color(
+                g,
+                p.trackpad_outline,
+                if tp_click {
+                    COL_TP_CLICK_OUTLINE
+                } else {
+                    COL_TP_LIGHTBAR
+                },
+            );
 
-        let right_grip = [
-            Point { x: cx + 180, y: cy - 52 },
-            Point { x: cx + 122, y: cy - 64 },
-            Point { x: cx + 96, y: cy + 28 },
-            Point { x: cx + 150, y: cy + 104 },
-            Point { x: cx + 190, y: cy + 92 },
-            Point { x: cx + 208, y: cy + 20 },
-        ];
-        draw_poly(hdc, &right_grip, COL_SHELL_WHITE, COL_SHELL_STROKE, 2);
-
-        // Rounded grip caps
-        draw_circle(hdc, cx - 169, cy + 93, 21, COL_SHELL_SHADE, COL_SHELL_STROKE, 1);
-        draw_circle(hdc, cx + 169, cy + 93, 21, COL_SHELL_SHADE, COL_SHELL_STROKE, 1);
-
-        // Center upper white bridge + shoulders
-        draw_round_box(
-            hdc,
-            cx - 178,
-            cy - 64,
-            cx + 178,
-            cy + 36,
-            54,
-            COL_SHELL_WHITE,
-            COL_SHELL_STROKE,
-            2,
-        );
-
-        // Iconic matte-black DualSense lower chin housing the two analog sticks & PS button
-        let chin = [
-            Point { x: cx - 118, y: cy + 6 },
-            Point { x: cx + 118, y: cy + 6 },
-            Point { x: cx + 102, y: cy + 68 },
-            Point { x: cx + 46, y: cy + 54 },
-            Point { x: cx - 46, y: cy + 54 },
-            Point { x: cx - 102, y: cy + 68 },
-        ];
-        draw_poly(hdc, &chin, COL_CHIN_DARK, COL_BTN_STROKE, 1);
-
-        // --- Touchpad + Lightbar Glow + 2-Finger Multitouch Dots ---
-        let tp_x1 = cx - 64;
-        let tp_y1 = cy - 60;
-        let tp_x2 = cx + 64;
-        let tp_y2 = cy + 2;
-        let tp_click = btn(b, 13);
-        let tp_fill = if tp_click { COL_ACTIVE } else { rgb(36, 40, 49) };
-        let tp_border = if tp_click { COL_ACTIVE_GLOW } else { rgb(66, 152, 255) };
-        draw_round_box(hdc, tp_x1, tp_y1, tp_x2, tp_y2, 12, tp_fill, tp_border, 2);
-        draw_centered_text(
-            hdc,
-            if tp_click { "TOUCHPAD CLICK" } else { "TOUCHPAD" },
-            tp_x1,
-            tp_y1,
-            tp_x2,
-            tp_y2,
-            if tp_click { rgb(255, 255, 255) } else { rgb(105, 118, 138) },
-            st.font_small,
-        );
-
-        // Live 2-finger touch dots on touchpad
-        for (idx, tp) in inp.touch.iter().enumerate() {
-            if tp.active {
-                let fx = tp_x1 + 6 + ((tp.x as i32 * (tp_x2 - tp_x1 - 12)) / 1919);
-                let fy = tp_y1 + 6 + ((tp.y as i32 * (tp_y2 - tp_y1 - 12)) / 1079);
-                let col = if idx == 0 { COL_TOUCH_DOT1 } else { COL_TOUCH_DOT2 };
-                draw_circle(hdc, fx, fy, 6, col, rgb(255, 255, 255), 1);
+            let tp = vec_data::TRACKPAD_RECT;
+            let tp_pad = 16.0f32;
+            for (idx, finger) in inp.touch.iter().enumerate() {
+                if finger.active {
+                    let fx = tp[0]
+                        + tp_pad
+                        + ((finger.x.min(1919) as f32) / 1919.0) * (tp[2] - tp[0] - tp_pad * 2.0);
+                    let fy = tp[1]
+                        + tp_pad
+                        + ((finger.y.min(1079) as f32) / 1079.0) * (tp[3] - tp[1] - tp_pad * 2.0);
+                    let dot_col = if idx == 0 {
+                        COL_TOUCH_DOT1
+                    } else {
+                        COL_TOUCH_DOT2
+                    };
+                    fill_circle(g, fx, fy, 17.5, dot_col);
+                    let ring_pen = make_round_pen(COL_WHITE, 4.5);
+                    if !ring_pen.is_null() {
+                        GdipDrawEllipse(g, ring_pen, fx - 17.5, fy - 17.5, 35.0, 35.0);
+                        GdipDeletePen(ring_pen);
+                    }
+                }
             }
+
+            // --- Speaker Grill (5 recessed acoustic dots) ---
+            for &(sx, sy, sr) in vec_data::SPEAKER_DOTS {
+                fill_circle(g, sx, sy, sr, COL_SPEAKER_DOT);
+            }
+
+            // --- Create & Options Pill Buttons ---
+            let create_p = btn(b, 8);
+            let options_p = btn(b, 9);
+            fill_path_color(
+                g,
+                p.create_infill,
+                if create_p {
+                    COL_ACTIVE
+                } else {
+                    COL_BTN_LIGHT_IDLE
+                },
+            );
+            fill_path_color(
+                g,
+                p.create_outline,
+                if create_p {
+                    COL_ACTIVE_OUTLINE
+                } else {
+                    COL_BTN_LIGHT_OUTLINE
+                },
+            );
+            fill_path_color(
+                g,
+                p.options_infill,
+                if options_p {
+                    COL_ACTIVE
+                } else {
+                    COL_BTN_LIGHT_IDLE
+                },
+            );
+            fill_path_color(
+                g,
+                p.options_outline,
+                if options_p {
+                    COL_ACTIVE_OUTLINE
+                } else {
+                    COL_BTN_LIGHT_OUTLINE
+                },
+            );
+
+            // --- D-Pad (Up / Down / Left / Right) ---
+            let d_up = matches!(inp.dpad, 7 | 0 | 1);
+            let d_right = matches!(inp.dpad, 1 | 2 | 3);
+            let d_down = matches!(inp.dpad, 3 | 4 | 5);
+            let d_left = matches!(inp.dpad, 5 | 6 | 7);
+            for (infill, outline, pressed) in [
+                (p.up_infill, p.up_outline, d_up),
+                (p.down_infill, p.down_outline, d_down),
+                (p.left_infill, p.left_outline, d_left),
+                (p.right_infill, p.right_outline, d_right),
+            ] {
+                fill_path_color(
+                    g,
+                    infill,
+                    if pressed {
+                        COL_ACTIVE
+                    } else {
+                        COL_BTN_LIGHT_IDLE
+                    },
+                );
+                fill_path_color(
+                    g,
+                    outline,
+                    if pressed {
+                        COL_ACTIVE_OUTLINE
+                    } else {
+                        COL_BTN_LIGHT_OUTLINE
+                    },
+                );
+            }
+
+            // --- PlayStation Face Buttons (Triangle / Circle / Cross / Square) ---
+            let face_items = [
+                (
+                    p.triangle_infill,
+                    p.triangle_outline,
+                    vec_data::TRIANGLE_CENTER,
+                    COL_TRIANGLE,
+                    btn(b, 3),
+                    0u8,
+                ),
+                (
+                    p.circle_infill,
+                    p.circle_outline,
+                    vec_data::CIRCLE_CENTER,
+                    COL_CIRCLE,
+                    btn(b, 2),
+                    1u8,
+                ),
+                (
+                    p.cross_infill,
+                    p.cross_outline,
+                    vec_data::CROSS_CENTER,
+                    COL_CROSS,
+                    btn(b, 1),
+                    2u8,
+                ),
+                (
+                    p.square_infill,
+                    p.square_outline,
+                    vec_data::SQUARE_CENTER,
+                    COL_SQUARE,
+                    btn(b, 0),
+                    3u8,
+                ),
+            ];
+            for (infill, outline, (fcx, fcy), accent, pressed, kind) in face_items {
+                fill_path_color(
+                    g,
+                    infill,
+                    if pressed { accent } else { COL_BTN_LIGHT_IDLE },
+                );
+                fill_path_color(
+                    g,
+                    outline,
+                    if pressed {
+                        COL_WHITE
+                    } else {
+                        COL_BTN_LIGHT_OUTLINE
+                    },
+                );
+                draw_face_symbol(g, kind, fcx, fcy, if pressed { COL_WHITE } else { accent });
+            }
+
+            // --- PS Home & Hardware Mic Mute Buttons ---
+            let ps_p = btn(b, 12);
+            fill_path_color(
+                g,
+                p.ps_infill,
+                if ps_p { COL_ACTIVE } else { COL_BTN_DARK_IDLE },
+            );
+            fill_path_color(
+                g,
+                p.ps_outline,
+                if ps_p {
+                    COL_ACTIVE_OUTLINE
+                } else {
+                    COL_BTN_DARK_OUTLINE
+                },
+            );
+
+            let mute_p = btn(b, 14);
+            let mute_fill = if mute_p {
+                COL_MUTE_PRESS
+            } else if inp.mic_muted_hw {
+                COL_MUTE_HW
+            } else {
+                COL_BTN_DARK_IDLE
+            };
+            fill_path_color(g, p.mute_infill, mute_fill);
+            fill_path_color(
+                g,
+                p.mute_outline,
+                if mute_p {
+                    COL_FORCE_OUTLINE
+                } else {
+                    COL_BTN_DARK_OUTLINE
+                },
+            );
+
+            // --- Recessed Analog Stick Wells + Crosshair Guides ---
+            let l3_p = btn(b, 10);
+            let r3_p = btn(b, 11);
+            fill_path_color(g, p.l3_well, COL_WELL_BG);
+            fill_path_color(
+                g,
+                p.l3_surround,
+                if l3_p { COL_ACTIVE_OUTLINE } else { COL_WELL_RING },
+            );
+            fill_path_color(g, p.r3_well, COL_WELL_BG);
+            fill_path_color(
+                g,
+                p.r3_surround,
+                if r3_p { COL_ACTIVE_OUTLINE } else { COL_WELL_RING },
+            );
+
+            let guide_pen = make_round_pen(COL_WELL_GUIDE, 3.0);
+            if !guide_pen.is_null() {
+                for (scx, scy) in [vec_data::L3_CENTER, vec_data::R3_CENTER] {
+                    GdipDrawLine(g, guide_pen, scx - 46.0, scy, scx + 46.0, scy);
+                    GdipDrawLine(g, guide_pen, scx, scy - 46.0, scx, scy + 46.0);
+                }
+                GdipDeletePen(guide_pen);
+            }
+
+            // --- Movable L3 & R3 Thumbstick Caps ---
+            let max_travel = 24.0f32;
+            let draw_stick_cap = |infill: GpPath,
+                                  outline: GpPath,
+                                  raw_x: u8,
+                                  raw_y: u8,
+                                  clicked: bool| {
+                let dx = ((raw_x as f32 - 128.0) / 128.0) * max_travel;
+                let dy = ((raw_y as f32 - 128.0) / 128.0) * max_travel;
+                let moved = raw_x.abs_diff(128) > 10 || raw_y.abs_diff(128) > 10;
+                let mut saved: u32 = 0;
+                GdipSaveGraphics(g, &mut saved);
+                GdipTranslateWorldTransform(g, dx, dy, MATRIX_ORDER_PREPEND);
+                fill_path_color(
+                    g,
+                    infill,
+                    if clicked {
+                        COL_ACTIVE
+                    } else if moved {
+                        COL_STICK_MOVED
+                    } else {
+                        COL_STICK_IDLE
+                    },
+                );
+                fill_path_color(
+                    g,
+                    outline,
+                    if clicked || moved {
+                        COL_ACTIVE_OUTLINE
+                    } else {
+                        COL_STICK_OUTLINE_IDLE
+                    },
+                );
+                GdipRestoreGraphics(g, saved);
+            };
+            draw_stick_cap(p.l3_infill, p.l3_outline, inp.lx, inp.ly, l3_p);
+            draw_stick_cap(p.r3_infill, p.r3_outline, inp.rx, inp.ry, r3_p);
+
+            GdipDeleteGraphics(g);
         }
 
-        // --- Create & Options Pill Buttons ---
-        let create_p = btn(b, 8);
-        let options_p = btn(b, 9);
-        draw_round_box(
+        // 3. Minimalist Side HUD Telemetry (left & right wings) + Bottom Status Strip
+        let l2_pct = (inp.l2 as i32 * 100) / 255;
+        let r2_pct = (inp.r2 as i32 * 100) / 255;
+        let l2_force = inp.l2_force_status > 0;
+        let r2_force = inp.r2_force_status > 0;
+
+        // Left HUD wing
+        draw_text_line(
             hdc,
-            cx - 84,
-            cy - 48,
-            cx - 72,
-            cy - 28,
-            6,
-            if create_p { COL_ACTIVE } else { COL_BTN_IDLE },
-            if create_p { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-            1,
+            "L2 TRIGGER",
+            16,
+            14,
+            160,
+            28,
+            GDI_TEXT_MUTED,
+            st.font_label,
+            DT_LEFT | DT_SINGLELINE,
         );
-        draw_round_box(
-            hdc,
-            cx + 72,
-            cy - 48,
-            cx + 84,
-            cy - 28,
-            6,
-            if options_p { COL_ACTIVE } else { COL_BTN_IDLE },
-            if options_p { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-            1,
-        );
-
-        // --- D-Pad (Left Wing) ---
-        let dpx = cx - 130;
-        let dpy = cy - 16;
-        let d_up = matches!(inp.dpad, 7 | 0 | 1);
-        let d_right = matches!(inp.dpad, 1 | 2 | 3);
-        let d_down = matches!(inp.dpad, 3 | 4 | 5);
-        let d_left = matches!(inp.dpad, 5 | 6 | 7);
-
-        let draw_dpad_arm = |x1: i32, y1: i32, x2: i32, y2: i32, pressed: bool, lbl: &str| {
-            draw_round_box(
-                hdc,
-                x1,
-                y1,
-                x2,
-                y2,
-                6,
-                if pressed { COL_ACTIVE } else { COL_BTN_IDLE },
-                if pressed { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-                if pressed { 2 } else { 1 },
-            );
-            draw_centered_text(hdc, lbl, x1, y1, x2, y2, COL_TEXT_LIGHT, st.font_bold);
-        };
-        draw_dpad_arm(dpx - 10, dpy - 32, dpx + 10, dpy - 10, d_up, "^");
-        draw_dpad_arm(dpx - 10, dpy + 10, dpx + 10, dpy + 32, d_down, "v");
-        draw_dpad_arm(dpx - 32, dpy - 10, dpx - 10, dpy + 10, d_left, "<");
-        draw_dpad_arm(dpx + 10, dpy - 10, dpx + 32, dpy + 10, d_right, ">");
-
-        // --- PlayStation Face Buttons (Right Wing: Triangle, Circle, Cross, Square) ---
-        let fcx = cx + 130;
-        let fcy = cy - 16;
-        let draw_face = |x: i32, y: i32, pressed: bool, accent: u32, sym: &str| {
-            draw_circle(
-                hdc,
-                x,
-                y,
-                13,
-                if pressed { accent } else { COL_BTN_IDLE },
-                if pressed { rgb(255, 255, 255) } else { accent },
-                2,
-            );
-            draw_centered_text(
-                hdc,
-                sym,
-                x - 12,
-                y - 12,
-                x + 12,
-                y + 12,
-                if pressed { COL_TEXT_DARK } else { accent },
-                st.font_bold,
-            );
-        };
-        draw_face(fcx, fcy - 24, btn(b, 3), COL_TRIANGLE, "T");
-        draw_face(fcx + 24, fcy, btn(b, 2), COL_CIRCLE, "O");
-        draw_face(fcx, fcy + 24, btn(b, 1), COL_CROSS, "X");
-        draw_face(fcx - 24, fcy, btn(b, 0), COL_SQUARE, "S");
-
-        // --- PS Button & Mic Mute Button ---
-        let ps_p = btn(b, 12);
-        draw_circle(
-            hdc,
-            cx,
-            cy + 24,
-            11,
-            if ps_p { COL_ACTIVE } else { COL_BTN_IDLE },
-            if ps_p { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-            2,
-        );
-        draw_centered_text(hdc, "PS", cx - 11, cy + 13, cx + 11, cy + 35, COL_TEXT_LIGHT, st.font_small);
-
-        let mute_p = btn(b, 14);
-        draw_round_box(
-            hdc,
-            cx - 12,
-            cy + 41,
-            cx + 12,
-            cy + 49,
-            4,
-            if mute_p {
-                rgb(255, 165, 40)
-            } else if inp.mic_muted_hw {
-                rgb(185, 110, 25)
-            } else {
-                COL_BTN_IDLE
-            },
-            COL_BTN_STROKE,
-            1,
-        );
-
-        // --- Left & Right Analog Sticks with Live Deflection + L3/R3 Click ---
-        let draw_stick = |sx: i32, sy: i32, raw_x: u8, raw_y: u8, clicked: bool, tag: &str| {
-            let well_r = 25;
-            draw_circle(
-                hdc,
-                sx,
-                sy,
-                well_r,
-                rgb(20, 22, 28),
-                if clicked { COL_ACTIVE_GLOW } else { COL_BTN_STROKE },
-                if clicked { 2 } else { 1 },
-            );
-            // Crosshair guides
-            let guide_pen = CreatePen(PS_SOLID, 1, rgb(42, 48, 60));
-            let old_pen = SelectObject(hdc, guide_pen);
-            MoveToEx(hdc, sx - well_r + 4, sy, null_mut());
-            LineTo(hdc, sx + well_r - 4, sy);
-            MoveToEx(hdc, sx, sy - well_r + 4, null_mut());
-            LineTo(hdc, sx, sy + well_r - 4);
-            SelectObject(hdc, old_pen);
-            DeleteObject(guide_pen);
-
-            let dx = ((raw_x as i32 - 128) * 14) / 128;
-            let dy = ((raw_y as i32 - 128) * 14) / 128;
-            let moved = raw_x.abs_diff(128) > 10 || raw_y.abs_diff(128) > 10;
-            draw_circle(
-                hdc,
-                sx + dx,
-                sy + dy,
-                12,
-                if clicked {
-                    COL_ACTIVE
-                } else if moved {
-                    rgb(70, 120, 185)
-                } else {
-                    rgb(62, 68, 82)
-                },
-                if clicked || moved { COL_ACTIVE_GLOW } else { rgb(115, 126, 145) },
-                2,
-            );
-            draw_centered_text(hdc, tag, sx + dx - 10, sy + dy - 10, sx + dx + 10, sy + dy + 10, COL_TEXT_LIGHT, st.font_small);
-        };
-        draw_stick(cx - 64, cy + 36, inp.lx, inp.ly, btn(b, 10), "L");
-        draw_stick(cx + 64, cy + 36, inp.rx, inp.ry, btn(b, 11), "R");
-
-        // --- Live Pressed-Button & Stick Readout Bar at Bottom of Canvas ---
-        let old_f = SelectObject(hdc, st.font_small);
-        SetBkMode(hdc, TRANSPARENT);
-        let readout = if st.connected {
-            format!(
-                "Pressed: {}   |   L({},{})  R({},{})",
-                format_pressed_buttons(inp),
-                inp.lx,
-                inp.ly,
-                inp.rx,
-                inp.ry
-            )
+        let l2_txt = if l2_force {
+            format!("{l2_pct}%  FORCE")
         } else {
-            "Connect a Bluetooth DualSense to see live button presses, sticks & touchpad here."
+            format!("{l2_pct}%")
+        };
+        draw_text_line(
+            hdc,
+            &l2_txt,
+            16,
+            29,
+            160,
+            50,
+            if l2_force {
+                GDI_TEXT_FORCE
+            } else if inp.l2 > 8 {
+                GDI_TEXT_ACCENT
+            } else {
+                GDI_TEXT_LIGHT
+            },
+            st.font_big,
+            DT_LEFT | DT_SINGLELINE,
+        );
+
+        draw_text_line(
+            hdc,
+            "LEFT STICK",
+            16,
+            172,
+            160,
+            186,
+            GDI_TEXT_MUTED,
+            st.font_label,
+            DT_LEFT | DT_SINGLELINE,
+        );
+        let l_stick_txt = format!("X {:>3}   Y {:>3}", inp.lx, inp.ly);
+        draw_text_line(
+            hdc,
+            &l_stick_txt,
+            16,
+            188,
+            160,
+            206,
+            GDI_TEXT_LIGHT,
+            st.font_value,
+            DT_LEFT | DT_SINGLELINE,
+        );
+
+        // Right HUD wing
+        draw_text_line(
+            hdc,
+            "R2 TRIGGER",
+            w - 160,
+            14,
+            w - 16,
+            28,
+            GDI_TEXT_MUTED,
+            st.font_label,
+            DT_RIGHT | DT_SINGLELINE,
+        );
+        let r2_txt = if r2_force {
+            format!("{r2_pct}%  FORCE")
+        } else {
+            format!("{r2_pct}%")
+        };
+        draw_text_line(
+            hdc,
+            &r2_txt,
+            w - 160,
+            29,
+            w - 16,
+            50,
+            if r2_force {
+                GDI_TEXT_FORCE
+            } else if inp.r2 > 8 {
+                GDI_TEXT_ACCENT
+            } else {
+                GDI_TEXT_LIGHT
+            },
+            st.font_big,
+            DT_RIGHT | DT_SINGLELINE,
+        );
+
+        draw_text_line(
+            hdc,
+            "RIGHT STICK",
+            w - 160,
+            172,
+            w - 16,
+            186,
+            GDI_TEXT_MUTED,
+            st.font_label,
+            DT_RIGHT | DT_SINGLELINE,
+        );
+        let r_stick_txt = format!("X {:>3}   Y {:>3}", inp.rx, inp.ry);
+        draw_text_line(
+            hdc,
+            &r_stick_txt,
+            w - 160,
+            188,
+            w - 16,
+            206,
+            GDI_TEXT_LIGHT,
+            st.font_value,
+            DT_RIGHT | DT_SINGLELINE,
+        );
+
+        // Bottom live pressed-button & touchpad status strip
+        let readout = if st.connected {
+            let mut touch_str = String::new();
+            for (idx, f) in inp.touch.iter().enumerate() {
+                if f.active {
+                    if !touch_str.is_empty() {
+                        touch_str.push_str(", ");
+                    }
+                    touch_str.push_str(&format!("F{}({},{})", idx + 1, f.x, f.y));
+                }
+            }
+            if touch_str.is_empty() {
+                format!("Pressed: {}", format_pressed_buttons(inp))
+            } else {
+                format!("Pressed: {}   |   Touch: {}", format_pressed_buttons(inp), touch_str)
+            }
+        } else {
+            "Connect a Bluetooth DualSense to see live button presses, sticks & touchpad."
                 .to_string()
         };
-        SetTextColor(
+        draw_text_line(
             hdc,
-            if st.connected { COL_TEXT_LIGHT } else { COL_TEXT_MUTED },
-        );
-        let mut r_bot = Rect {
-            left: 12,
-            top: h - 24,
-            right: w - 12,
-            bottom: h - 4,
-        };
-        let w_txt = wide(&readout);
-        DrawTextW(
-            hdc,
-            w_txt.as_ptr(),
-            (w_txt.len() - 1) as i32,
-            &mut r_bot,
+            &readout,
+            14,
+            h - 24,
+            w - 14,
+            h - 4,
+            if st.connected {
+                GDI_TEXT_LIGHT
+            } else {
+                GDI_TEXT_MUTED
+            },
+            st.font_value,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        SelectObject(hdc, old_f);
     }
 
     unsafe extern "system" fn canvas_wnd_proc(

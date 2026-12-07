@@ -1,7 +1,7 @@
 [package]
 name = "dualsense-usbip"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Cross-platform Virtual Composite USB DualSense (UAC 1.0 4ch Audio + HID) over USB/IP 1.1.1 for native libScePad / PC game parity"
 
 [dependencies]

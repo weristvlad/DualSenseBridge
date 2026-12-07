@@ -26,6 +26,7 @@ pub struct BridgeSettings {
     pub idle_power_off_minutes: u32,
     pub start_with_windows: bool,
     pub minimize_to_tray: bool,
+    pub auto_check_updates: bool,
     pub usbip_port: u16,
 }
 
@@ -51,6 +52,7 @@ impl Default for BridgeSettings {
             idle_power_off_minutes: 0,
             start_with_windows: false,
             minimize_to_tray: true,
+            auto_check_updates: true,
             usbip_port: 3240,
         }
     }
@@ -140,6 +142,7 @@ impl BridgeSettings {
   \"idle_power_off_minutes\": {},\n\
   \"start_with_windows\": {},\n\
   \"minimize_to_tray\": {},\n\
+  \"auto_check_updates\": {},\n\
   \"usbip_port\": {}\n\
 }}\n",
             self.bridge_enabled,
@@ -164,6 +167,7 @@ impl BridgeSettings {
             self.idle_power_off_minutes,
             self.start_with_windows,
             self.minimize_to_tray,
+            self.auto_check_updates,
             self.usbip_port
         )
     }
@@ -205,6 +209,7 @@ impl BridgeSettings {
                 "idle_power_off_minutes" => if let Ok(v) = val.parse::<u32>() { s.idle_power_off_minutes = v.min(180); },
                 "start_with_windows" => if let Ok(b) = val.parse() { s.start_with_windows = b; },
                 "minimize_to_tray" => if let Ok(b) = val.parse() { s.minimize_to_tray = b; },
+                "auto_check_updates" => if let Ok(b) = val.parse() { s.auto_check_updates = b; },
                 "usbip_port" => if let Ok(v) = val.parse::<u16>() { if v >= 1024 { s.usbip_port = v; } },
                 _ => {}
             }

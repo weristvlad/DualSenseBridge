@@ -43,7 +43,7 @@ if [ ! -f "$CACHE_DIR/opus.dll" ]; then
         -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF \
         -DCMAKE_C_FLAGS="-DDLL_EXPORT" \
         -DCMAKE_SHARED_LINKER_FLAGS="-static-libgcc"
-    cmake --build "$OPUS_WORK/build" -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    cmake --build "$OPUS_WORK/build" -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     OPUS_BUILT="$(find "$OPUS_WORK/build" -name '*opus*.dll' | head -n 1)"
     cp "$OPUS_BUILT" "$CACHE_DIR/opus.dll"
     x86_64-w64-mingw32-strip --strip-unneeded "$CACHE_DIR/opus.dll"
@@ -77,12 +77,16 @@ done
 echo "[OK] All 7 Opus C ABI symbols verified in opus.dll!"
 
 echo "=== [4/5] Ensuring official signed usbip-win2 & HidHide installers are cached ==="
+GH_HDRS=(-H "Accept: application/vnd.github+json")
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    GH_HDRS+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+fi
 if [ ! -f "$CACHE_DIR/USBip-x64.exe" ]; then
-    USBIP_URL="$(curl -sL -H "Accept: application/vnd.github+json" https://api.github.com/repos/vadimgrn/usbip-win2/releases/latest | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('-x64.exe')][0])")"
+    USBIP_URL="$(curl -sL "${GH_HDRS[@]}" https://api.github.com/repos/vadimgrn/usbip-win2/releases/latest | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('-x64.exe')][0])")"
     curl -sSL "$USBIP_URL" -o "$CACHE_DIR/USBip-x64.exe"
 fi
 if [ ! -f "$CACHE_DIR/HidHide-x64.exe" ]; then
-    HH_URL="$(curl -sL -H "Accept: application/vnd.github+json" https://api.github.com/repos/nefarius/HidHide/releases/latest | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('_x64.exe')][0])")"
+    HH_URL="$(curl -sL "${GH_HDRS[@]}" https://api.github.com/repos/nefarius/HidHide/releases/latest | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('_x64.exe')][0])")"
     curl -sSL "$HH_URL" -o "$CACHE_DIR/HidHide-x64.exe"
 fi
 

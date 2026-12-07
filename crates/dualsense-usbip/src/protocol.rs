@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -91,7 +91,18 @@ impl UsbIpConnection {
         } else {
             0
         };
-        let mut buf = Vec::with_capacity(48 + if urb.dir_in { in_data.len() } else { 0 });
+        let payload_len = if urb.dir_in { in_data.len() } else { 0 };
+        if payload_len <= 80 {
+            // Zero-allocation fast path for 250 Hz 64B HID IN & 0B HID OUT completions
+            let mut stack = [0u8; 128];
+            fill_ret_header(&mut stack[..48], urb, status, actual as i32, 0, 0);
+            if payload_len > 0 {
+                stack[48..48 + payload_len].copy_from_slice(in_data);
+            }
+            self.send_raw(&stack[..48 + payload_len]);
+            return;
+        }
+        let mut buf = Vec::with_capacity(48 + payload_len);
         write_ret_header(&mut buf, urb, status, actual as i32, 0, 0);
         if urb.dir_in {
             buf.extend_from_slice(in_data);
@@ -149,6 +160,26 @@ impl UsbIpConnection {
     }
 }
 
+fn fill_ret_header(
+    hdr: &mut [u8],
+    urb: &Urb,
+    status: i32,
+    actual: i32,
+    packets: i32,
+    errors: i32,
+) {
+    hdr[0..4].copy_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
+    hdr[4..8].copy_from_slice(&urb.seq_num.to_be_bytes());
+    hdr[8..20].fill(0);
+    // devid, dir, ep remain 0 in RET_SUBMIT (matching Linux usbip stub & usbip-win2)
+    hdr[20..24].copy_from_slice(&status.to_be_bytes());
+    hdr[24..28].copy_from_slice(&actual.to_be_bytes());
+    hdr[28..32].copy_from_slice(&urb.start_frame.to_be_bytes());
+    hdr[32..36].copy_from_slice(&(if urb.is_iso() { packets } else { 0 }).to_be_bytes());
+    hdr[36..40].copy_from_slice(&errors.to_be_bytes());
+    hdr[40..48].fill(0);
+}
+
 fn write_ret_header(
     buf: &mut Vec<u8>,
     urb: &Urb,
@@ -158,14 +189,7 @@ fn write_ret_header(
     errors: i32,
 ) {
     let mut hdr = [0u8; 48];
-    hdr[0..4].copy_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
-    hdr[4..8].copy_from_slice(&urb.seq_num.to_be_bytes());
-    // devid, dir, ep remain 0 in RET_SUBMIT (matching Linux usbip stub & usbip-win2)
-    hdr[20..24].copy_from_slice(&status.to_be_bytes());
-    hdr[24..28].copy_from_slice(&actual.to_be_bytes());
-    hdr[28..32].copy_from_slice(&urb.start_frame.to_be_bytes());
-    hdr[32..36].copy_from_slice(&(if urb.is_iso() { packets } else { 0 }).to_be_bytes());
-    hdr[36..40].copy_from_slice(&errors.to_be_bytes());
+    fill_ret_header(&mut hdr, urb, status, actual, packets, errors);
     buf.extend_from_slice(&hdr);
 }
 
@@ -194,6 +218,7 @@ impl UsbIpServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_gen = Arc::new(AtomicU64::new(0));
         let on_log = Arc::new(on_log);
         let on_attach = Arc::new(on_attach);
 
@@ -211,12 +236,13 @@ impl UsbIpServer {
                         Ok((stream, _peer)) => {
                             let dev = Arc::clone(&device);
                             let st = Arc::clone(&stop_bg);
+                            let gen_ref = Arc::clone(&active_gen);
                             let log = Arc::clone(&on_log);
                             let att = Arc::clone(&on_attach);
                             let _ = thread::Builder::new()
                                 .name("usbip-client".into())
                                 .spawn(move || {
-                                    handle_client(stream, dev, st, log, att);
+                                    handle_client(stream, dev, st, gen_ref, log, att);
                                 });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -259,9 +285,20 @@ fn handle_client<D: UsbIpDevice>(
     mut stream: TcpStream,
     device: Arc<D>,
     stop: Arc<AtomicBool>,
+    active_gen: Arc<AtomicU64>,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
     on_attach: Arc<dyn Fn(bool) + Send + Sync>,
 ) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
@@ -307,15 +344,19 @@ fn handle_client<D: UsbIpDevice>(
                 Ok(s) => s,
                 Err(_) => return,
             };
+            let my_gen = active_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let conn = Arc::new(UsbIpConnection::new(writer_stream));
             on_log(format!("USB/IP: virtual DualSense attached (bus {})", info.bus_id));
             on_attach(true);
 
-            urb_loop(&mut stream, &device, &conn, &stop);
+            urb_loop(&mut stream, &device, &conn, &stop, &active_gen, my_gen);
 
-            device.detached();
-            on_attach(false);
-            on_log("USB/IP: virtual DualSense detached".into());
+            // Only tear down shared virtual device if no newer import session superseded us
+            if active_gen.load(Ordering::SeqCst) == my_gen {
+                device.detached();
+                on_attach(false);
+                on_log("USB/IP: virtual DualSense detached".into());
+            }
         }
         other => {
             on_log(format!("USB/IP: unknown op_code 0x{other:04X}"));
@@ -328,9 +369,11 @@ fn urb_loop<D: UsbIpDevice>(
     device: &Arc<D>,
     conn: &Arc<UsbIpConnection>,
     stop: &Arc<AtomicBool>,
+    active_gen: &Arc<AtomicU64>,
+    my_gen: u64,
 ) {
     let mut hdr = [0u8; 48];
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && active_gen.load(Ordering::Relaxed) == my_gen {
         if read_exact_stoppable(stream, &mut hdr, stop).is_err() {
             break;
         }

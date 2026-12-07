@@ -8,6 +8,7 @@
 
 mod bridge;
 mod config;
+mod i18n;
 mod opus_dyn;
 mod pad_canvas_win32;
 mod pad_vector_data;
@@ -204,17 +205,17 @@ fn run_selftest() -> Result<(), String> {
 
 fn run_cli(mgr: Arc<BridgeManager>) {
     println!("DualSenseBridge running in CLI mode (Ctrl+C to quit)...");
-    let mut last_log_count = 0usize;
+    let mut last_log_seq = 0u64;
     loop {
         let snap = mgr.snapshot();
-        let logs = mgr.recent_logs();
-        for line in logs.iter().skip(last_log_count) {
+        let (logs, next_seq) = mgr.recent_logs_since(last_log_seq);
+        last_log_seq = next_seq;
+        for line in logs {
             println!("[log] {line}");
         }
-        last_log_count = logs.len();
 
         println!(
-            "[status] BT={} ({}) | Bat={:?}% | VirtualUSB={} | 4chAudio={} | Haptics={} | Spk={} | In={} Out={} AudioPkts={} MaxWr={:.2}ms",
+            "[status] BT={} ({}) | Bat={:?}% | VirtualUSB={} | 4chAudio={} | Haptics={} | Spk={} | Poll={:.0}Hz | TxAvg={:.1}ms Peak={:.1}ms | In={} Out={} Aud={}",
             if snap.bt_connected { "CONNECTED" } else { "waiting" },
             snap.bt_mac,
             snap.battery_percent.unwrap_or(0),
@@ -222,10 +223,12 @@ fn run_cli(mgr: Arc<BridgeManager>) {
             snap.audio_streaming,
             snap.haptics_active,
             snap.speaker_active,
+            snap.bt_health.input_hz,
+            snap.bt_health.avg_write_ms,
+            snap.bt_health.peak_write_ms,
             snap.input_reports,
             snap.output_reports,
-            snap.bt_audio_packets,
-            snap.max_write_ms
+            snap.bt_audio_packets
         );
         thread::sleep(Duration::from_secs(2));
     }

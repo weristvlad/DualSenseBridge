@@ -134,7 +134,12 @@ pub fn bt_build_audio_0x36_with_state(
     // Sub-packet 0x91 MUST come first at pkt[2] (0x36 single-frame audio header: len=7, 5x buf_len)
     pkt[2] = 0x91;
     pkt[3] = 7;
-    pkt[4] = if mic_enabled { 0xFF } else { 0xFE };
+    pkt[4] = match (opus_200.is_some(), mic_enabled) {
+        (true, true) => 0xFF,
+        (true, false) => 0xFE,
+        (false, true) => 0b0110_0111,
+        (false, false) => 0b0110_0110,
+    };
     pkt[5..10].fill(buf_len);
     pkt[10] = pkt_counter;
 

@@ -322,7 +322,7 @@ pub fn encode_machine(
     let ep = end.clamp(sp + 1, 9);
     let mask: u16 = (1u16 << sp) | (1u16 << ep);
     let m = mask.to_le_bytes();
-    let pair: u8 = (amp_a & 0x07) | ((amp_b & 0x07) << 3);
+    let pair: u8 = (amp_a.min(7) & 0x07) | ((amp_b.min(7) & 0x07) << 3);
     [
         TriggerOpcode::Machine as u8,
         m[0], m[1],

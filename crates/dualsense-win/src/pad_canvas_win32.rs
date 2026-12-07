@@ -1,9 +1,10 @@
 //! Flicker-free double-buffered Win32 GDI+ (`gdiplus.dll`) 2D DualSense controller diagram.
 //!
 //! Renders the authentic MIT-licensed `dualshock-tools` DualSense SVG vector with full
-//! anti-aliasing (`SmoothingModeHighQuality`), live button illumination, curved analog
-//! L2/R2 fill meters + adaptive-force badges, live 2D stick deflection inside recessed
-//! wells, L3/R3 click rings, hardware mic-mute indicator, and 2-finger touchpad tracking.
+//! anti-aliasing (`SmoothingModeHighQuality`), DPI-scaled HUD telemetry, live button
+//! illumination, curved analog L2/R2 fill meters + adaptive-force badges, live 2D stick
+//! deflection inside recessed wells, L3/R3 click rings, hardware mic-mute indicator,
+//! and 2-finger capacitive touchpad tracking.
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -11,11 +12,13 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Once;
 
     use dualsense_core::reports::DualSenseInput;
 
     use crate::bridge::format_pressed_buttons;
+    use crate::i18n::{strings, Lang};
     use crate::pad_vector_data as vec_data;
     use crate::pad_vector_data::VecCmd;
 
@@ -31,7 +34,6 @@ mod imp {
     type Lparam = isize;
     type Lresult = isize;
 
-    // GDI+ opaque handles
     type GpGraphics = *mut c_void;
     type GpPath = *mut c_void;
     type GpBrush = *mut c_void;
@@ -57,8 +59,8 @@ mod imp {
     const DEFAULT_CHARSET: u32 = 1;
     const CLEARTYPE_QUALITY: u32 = 5;
     const DEFAULT_PITCH: u32 = 0;
+    const IDC_ARROW: usize = 32512;
 
-    // GDI+ enums (verified against Windows/MinGW gdiplusenums.h)
     const FILL_MODE_ALTERNATE: i32 = 0;
     const SMOOTHING_MODE_HIGH_QUALITY: i32 = 2;
     const PIXEL_OFFSET_MODE_HIGH_QUALITY: i32 = 2;
@@ -68,12 +70,10 @@ mod imp {
     const LINE_CAP_ROUND: i32 = 2;
     const LINE_JOIN_ROUND: i32 = 2;
 
-    /// GDI `COLORREF` is `0x00BBGGRR`.
     const fn gdi_rgb(r: u8, g: u8, b: u8) -> u32 {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 
-    /// GDI+ `ARGB` is `0xAARRGGBB`.
     const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
         ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
     }
@@ -82,8 +82,8 @@ mod imp {
         argb(255, r, g, b)
     }
 
-    // Palette matching Windows 11 Dark Mode card + iconic two-tone PS5 DualSense
-    const GDI_CANVAS_BG: u32 = gdi_rgb(22, 25, 32);
+    const GDI_PARENT_BG: u32 = gdi_rgb(24, 27, 33);
+    const GDI_CANVAS_BG: u32 = gdi_rgb(20, 23, 30);
     const GDI_BORDER: u32 = gdi_rgb(52, 60, 74);
     const GDI_DIVIDER: u32 = gdi_rgb(39, 46, 59);
     const GDI_TEXT_LIGHT: u32 = gdi_rgb(228, 235, 245);
@@ -192,6 +192,7 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn LoadCursorW(hinst: Hinstance, name: *const u16) -> *mut c_void;
         fn CreateWindowExW(
             dwExStyle: u32,
             lpClassName: *const u16,
@@ -281,6 +282,7 @@ mod imp {
             input: *const GdiplusStartupInput,
             output: *mut c_void,
         ) -> i32;
+        fn GdiplusShutdown(token: usize);
         fn GdipCreateFromHDC(hdc: Hdc, graphics: *mut GpGraphics) -> i32;
         fn GdipDeleteGraphics(graphics: GpGraphics) -> i32;
         fn GdipSetSmoothingMode(graphics: GpGraphics, mode: i32) -> i32;
@@ -369,8 +371,9 @@ mod imp {
     }
 
     static GDIPLUS_INIT: Once = Once::new();
+    static GDIPLUS_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
-    fn ensure_gdiplus_started() {
+    fn ensure_gdiplus_started() -> bool {
         GDIPLUS_INIT.call_once(|| {
             let mut token: usize = 0;
             let input = GdiplusStartupInput {
@@ -380,13 +383,31 @@ mod imp {
                 suppress_external_codecs: 0,
             };
             unsafe {
-                let _ = GdiplusStartup(&mut token, &input, null_mut());
+                if GdiplusStartup(&mut token, &input, null_mut()) == 0 {
+                    GDIPLUS_TOKEN.store(token, Ordering::SeqCst);
+                }
             }
         });
+        GDIPLUS_TOKEN.load(Ordering::SeqCst) != 0
+    }
+
+    /// Shuts down GDI+ cleanly after all canvas windows have been destroyed.
+    pub fn shutdown_gdiplus() {
+        let tok = GDIPLUS_TOKEN.swap(0, Ordering::SeqCst);
+        if tok != 0 {
+            unsafe {
+                GdiplusShutdown(tok);
+            }
+        }
     }
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    #[inline]
+    fn scale_px(v: i32, dpi: u32) -> i32 {
+        ((v as i64 * dpi as i64) + 48) as i32 / 96
     }
 
     unsafe fn build_path(cmds: &[VecCmd]) -> GpPath {
@@ -433,7 +454,6 @@ mod imp {
         }
     }
 
-    /// Cached GDI+ `GpPath` handles built once per canvas for zero-allocation 60 FPS painting.
     struct PadPaths {
         body_outer: GpPath,
         body_left_shell: GpPath,
@@ -595,6 +615,8 @@ mod imp {
     struct CanvasState {
         input: DualSenseInput,
         connected: bool,
+        lang: Lang,
+        dpi: u32,
         font_label: Hfont,
         font_value: Hfont,
         font_big: Hfont,
@@ -602,12 +624,11 @@ mod imp {
     }
 
     impl CanvasState {
-        fn new() -> Self {
-            ensure_gdiplus_started();
+        fn make_fonts(dpi: u32) -> (Hfont, Hfont, Hfont) {
             unsafe {
                 let face = wide("Segoe UI");
-                let font_label = CreateFontW(
-                    -11,
+                let f_lbl = CreateFontW(
+                    -scale_px(11, dpi),
                     0,
                     0,
                     0,
@@ -622,8 +643,8 @@ mod imp {
                     DEFAULT_PITCH,
                     face.as_ptr(),
                 );
-                let font_value = CreateFontW(
-                    -12,
+                let f_val = CreateFontW(
+                    -scale_px(12, dpi),
                     0,
                     0,
                     0,
@@ -638,8 +659,8 @@ mod imp {
                     DEFAULT_PITCH,
                     face.as_ptr(),
                 );
-                let font_big = CreateFontW(
-                    -17,
+                let f_big = CreateFontW(
+                    -scale_px(17, dpi),
                     0,
                     0,
                     0,
@@ -654,15 +675,39 @@ mod imp {
                     DEFAULT_PITCH,
                     face.as_ptr(),
                 );
-                Self {
-                    input: DualSenseInput::default(),
-                    connected: false,
-                    font_label,
-                    font_value,
-                    font_big,
-                    paths: PadPaths::new(),
-                }
+                (f_lbl, f_val, f_big)
             }
+        }
+
+        fn new(dpi: u32, lang: Lang) -> Self {
+            let _ = ensure_gdiplus_started();
+            let (font_label, font_value, font_big) = Self::make_fonts(dpi);
+            Self {
+                input: DualSenseInput::default(),
+                connected: false,
+                lang,
+                dpi,
+                font_label,
+                font_value,
+                font_big,
+                paths: unsafe { PadPaths::new() },
+            }
+        }
+
+        fn set_dpi(&mut self, dpi: u32) {
+            if self.dpi == dpi || dpi == 0 {
+                return;
+            }
+            self.dpi = dpi;
+            unsafe {
+                DeleteObject(self.font_label);
+                DeleteObject(self.font_value);
+                DeleteObject(self.font_big);
+            }
+            let (fl, fv, fb) = Self::make_fonts(dpi);
+            self.font_label = fl;
+            self.font_value = fv;
+            self.font_big = fb;
         }
     }
 
@@ -757,7 +802,6 @@ mod imp {
             return;
         }
         match kind {
-            // Triangle
             0 => {
                 let pts = [
                     PointF { x: cx, y: cy - r },
@@ -772,18 +816,15 @@ mod imp {
                 ];
                 GdipDrawPolygon(g, pen, pts.as_ptr(), 3);
             }
-            // Circle
             1 => {
                 let cr = r * 0.88;
                 GdipDrawEllipse(g, pen, cx - cr, cy - cr, cr * 2.0, cr * 2.0);
             }
-            // Cross
             2 => {
                 let d = r * 0.78;
                 GdipDrawLine(g, pen, cx - d, cy - d, cx + d, cy + d);
                 GdipDrawLine(g, pen, cx + d, cy - d, cx - d, cy + d);
             }
-            // Square
             _ => {
                 let d = r * 0.78;
                 GdipDrawRectangle(g, pen, cx - d, cy - d, d * 2.0, d * 2.0);
@@ -826,48 +867,56 @@ mod imp {
         let inp = &st.input;
         let b = inp.buttons;
         let p = &st.paths;
+        let dpi = st.dpi.max(96);
+        let sx = |v: i32| scale_px(v, dpi);
 
-        // 1. Crisp Dark-Mode card background + rounded border via GDI
-        let bg_br = CreateSolidBrush(GDI_CANVAS_BG);
+        // 1. Crisp Dark-Mode card background matching parent outer corners + rounded border
+        let parent_br = CreateSolidBrush(GDI_PARENT_BG);
         let full = Rect {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        FillRect(hdc, &full, bg_br);
+        FillRect(hdc, &full, parent_br);
+        DeleteObject(parent_br);
+
+        let bg_br = CreateSolidBrush(GDI_CANVAS_BG);
         let border_pen = CreatePen(PS_SOLID, 1, GDI_BORDER);
         let old_br = SelectObject(hdc, bg_br);
         let old_pen = SelectObject(hdc, border_pen);
-        RoundRect(hdc, 0, 0, w, h, 10, 10);
+        let rad = sx(10);
+        RoundRect(hdc, 0, 0, w, h, rad, rad);
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
         DeleteObject(bg_br);
         DeleteObject(border_pen);
 
-        // Subtle divider above bottom status bar
+        let bot_bar_h = sx(26);
+        let div_y = h - bot_bar_h;
         let div_pen = CreatePen(PS_SOLID, 1, GDI_DIVIDER);
         let old_p2 = SelectObject(hdc, div_pen);
-        MoveToEx(hdc, 12, h - 26, null_mut());
-        LineTo(hdc, w - 12, h - 26);
+        MoveToEx(hdc, sx(12), div_y, null_mut());
+        LineTo(hdc, w - sx(12), div_y);
         SelectObject(hdc, old_p2);
         DeleteObject(div_pen);
+
+        // Compute centered DualSense vector transform
+        let pad_top = sx(8) as f32;
+        let pad_bot = (bot_bar_h + sx(4)) as f32;
+        let avail_h = ((h as f32) - pad_top - pad_bot).max(40.0);
+        let avail_w = ((w as f32) - (sx(24) as f32)).max(40.0);
+        let scale = (avail_h / vec_data::VIEW_H).min(avail_w / vec_data::VIEW_W);
+        let draw_w = vec_data::VIEW_W * scale;
+        let draw_h = vec_data::VIEW_H * scale;
+        let ox = ((w as f32) - draw_w) * 0.5;
+        let oy = pad_top + (avail_h - draw_h) * 0.5;
 
         // 2. Anti-aliased DualSense vector diagram via GDI+
         let mut g: GpGraphics = null_mut();
         if GdipCreateFromHDC(hdc, &mut g) == 0 && !g.is_null() {
             GdipSetSmoothingMode(g, SMOOTHING_MODE_HIGH_QUALITY);
             GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HIGH_QUALITY);
-
-            let pad_top = 8.0f32;
-            let pad_bot = 28.0f32;
-            let avail_h = ((h as f32) - pad_top - pad_bot).max(40.0);
-            let avail_w = ((w as f32) - 24.0).max(40.0);
-            let scale = (avail_h / vec_data::VIEW_H).min(avail_w / vec_data::VIEW_W);
-            let draw_w = vec_data::VIEW_W * scale;
-            let draw_h = vec_data::VIEW_H * scale;
-            let ox = ((w as f32) - draw_w) * 0.5;
-            let oy = pad_top + (avail_h - draw_h) * 0.5;
 
             GdipTranslateWorldTransform(g, ox, oy, MATRIX_ORDER_PREPEND);
             GdipScaleWorldTransform(g, scale, scale, MATRIX_ORDER_PREPEND);
@@ -957,8 +1006,8 @@ mod imp {
             }
 
             // --- Speaker Grill (5 recessed acoustic dots) ---
-            for &(sx, sy, sr) in vec_data::SPEAKER_DOTS {
-                fill_circle(g, sx, sy, sr, COL_SPEAKER_DOT);
+            for &(sdx, sdy, sr) in vec_data::SPEAKER_DOTS {
+                fill_circle(g, sdx, sdy, sr, COL_SPEAKER_DOT);
             }
 
             // --- Create & Options Pill Buttons ---
@@ -967,11 +1016,7 @@ mod imp {
             fill_path_color(
                 g,
                 p.create_infill,
-                if create_p {
-                    COL_ACTIVE
-                } else {
-                    COL_BTN_LIGHT_IDLE
-                },
+                if create_p { COL_ACTIVE } else { COL_BTN_LIGHT_IDLE },
             );
             fill_path_color(
                 g,
@@ -985,11 +1030,7 @@ mod imp {
             fill_path_color(
                 g,
                 p.options_infill,
-                if options_p {
-                    COL_ACTIVE
-                } else {
-                    COL_BTN_LIGHT_IDLE
-                },
+                if options_p { COL_ACTIVE } else { COL_BTN_LIGHT_IDLE },
             );
             fill_path_color(
                 g,
@@ -1001,7 +1042,7 @@ mod imp {
                 },
             );
 
-            // --- D-Pad (Up / Down / Left / Right) ---
+            // --- D-Pad ---
             let d_up = matches!(inp.dpad, 7 | 0 | 1);
             let d_right = matches!(inp.dpad, 1 | 2 | 3);
             let d_down = matches!(inp.dpad, 3 | 4 | 5);
@@ -1015,11 +1056,7 @@ mod imp {
                 fill_path_color(
                     g,
                     infill,
-                    if pressed {
-                        COL_ACTIVE
-                    } else {
-                        COL_BTN_LIGHT_IDLE
-                    },
+                    if pressed { COL_ACTIVE } else { COL_BTN_LIGHT_IDLE },
                 );
                 fill_path_color(
                     g,
@@ -1032,7 +1069,7 @@ mod imp {
                 );
             }
 
-            // --- PlayStation Face Buttons (Triangle / Circle / Cross / Square) ---
+            // --- Face Buttons (Triangle / Circle / Cross / Square) ---
             let face_items = [
                 (
                     p.triangle_infill,
@@ -1085,7 +1122,7 @@ mod imp {
                 draw_face_symbol(g, kind, fcx, fcy, if pressed { COL_WHITE } else { accent });
             }
 
-            // --- PS Home & Hardware Mic Mute Buttons ---
+            // --- PS Home & Mic Mute ---
             let ps_p = btn(b, 12);
             fill_path_color(
                 g,
@@ -1121,7 +1158,7 @@ mod imp {
                 },
             );
 
-            // --- Recessed Analog Stick Wells + Crosshair Guides ---
+            // --- Recessed Analog Stick Wells + Guides ---
             let l3_p = btn(b, 10);
             let r3_p = btn(b, 11);
             fill_path_color(g, p.l3_well, COL_WELL_BG);
@@ -1146,7 +1183,7 @@ mod imp {
                 GdipDeletePen(guide_pen);
             }
 
-            // --- Movable L3 & R3 Thumbstick Caps ---
+            // --- Movable L3 & R3 Thumbsticks ---
             let max_travel = 24.0f32;
             let draw_stick_cap = |infill: GpPath,
                                   outline: GpPath,
@@ -1187,36 +1224,43 @@ mod imp {
             GdipDeleteGraphics(g);
         }
 
-        // 3. Minimalist Side HUD Telemetry (left & right wings) + Bottom Status Strip
+        // 3. Dynamic DPI-aware Side HUD Telemetry (guaranteed zero overlap with silhouette!)
+        let margin = sx(14);
+        let left_wing_max = ((ox as i32) - sx(8)).max(margin + sx(60));
+        let right_wing_min = ((ox + draw_w) as i32 + sx(8)).min(w - margin - sx(60));
+
         let l2_pct = (inp.l2 as i32 * 100) / 255;
         let r2_pct = (inp.r2 as i32 * 100) / 255;
         let l2_force = inp.l2_force_status > 0;
         let r2_force = inp.r2_force_status > 0;
 
+        let stick_lbl_y = (div_y - sx(44)).max(sx(64));
+        let stick_val_y = stick_lbl_y + sx(16);
+
         // Left HUD wing
         draw_text_line(
             hdc,
-            "L2 TRIGGER",
-            16,
-            14,
-            160,
-            28,
+            if st.lang == Lang::Ru { "КУРОК L2" } else { "L2 TRIGGER" },
+            margin,
+            sx(12),
+            left_wing_max,
+            sx(26),
             GDI_TEXT_MUTED,
             st.font_label,
             DT_LEFT | DT_SINGLELINE,
         );
         let l2_txt = if l2_force {
-            format!("{l2_pct}%  FORCE")
+            format!("{l2_pct}% FORCE")
         } else {
             format!("{l2_pct}%")
         };
         draw_text_line(
             hdc,
             &l2_txt,
-            16,
-            29,
-            160,
-            50,
+            margin,
+            sx(28),
+            left_wing_max,
+            sx(50),
             if l2_force {
                 GDI_TEXT_FORCE
             } else if inp.l2 > 8 {
@@ -1227,26 +1271,25 @@ mod imp {
             st.font_big,
             DT_LEFT | DT_SINGLELINE,
         );
-
         draw_text_line(
             hdc,
-            "LEFT STICK",
-            16,
-            172,
-            160,
-            186,
+            if st.lang == Lang::Ru { "ЛЕВЫЙ СТИК" } else { "LEFT STICK" },
+            margin,
+            stick_lbl_y,
+            left_wing_max,
+            stick_lbl_y + sx(15),
             GDI_TEXT_MUTED,
             st.font_label,
             DT_LEFT | DT_SINGLELINE,
         );
-        let l_stick_txt = format!("X {:>3}   Y {:>3}", inp.lx, inp.ly);
+        let l_stick_txt = format!("X {:>3}  Y {:>3}", inp.lx, inp.ly);
         draw_text_line(
             hdc,
             &l_stick_txt,
-            16,
-            188,
-            160,
-            206,
+            margin,
+            stick_val_y,
+            left_wing_max,
+            stick_val_y + sx(18),
             GDI_TEXT_LIGHT,
             st.font_value,
             DT_LEFT | DT_SINGLELINE,
@@ -1255,27 +1298,27 @@ mod imp {
         // Right HUD wing
         draw_text_line(
             hdc,
-            "R2 TRIGGER",
-            w - 160,
-            14,
-            w - 16,
-            28,
+            if st.lang == Lang::Ru { "КУРОК R2" } else { "R2 TRIGGER" },
+            right_wing_min,
+            sx(12),
+            w - margin,
+            sx(26),
             GDI_TEXT_MUTED,
             st.font_label,
             DT_RIGHT | DT_SINGLELINE,
         );
         let r2_txt = if r2_force {
-            format!("{r2_pct}%  FORCE")
+            format!("{r2_pct}% FORCE")
         } else {
             format!("{r2_pct}%")
         };
         draw_text_line(
             hdc,
             &r2_txt,
-            w - 160,
-            29,
-            w - 16,
-            50,
+            right_wing_min,
+            sx(28),
+            w - margin,
+            sx(50),
             if r2_force {
                 GDI_TEXT_FORCE
             } else if inp.r2 > 8 {
@@ -1286,58 +1329,44 @@ mod imp {
             st.font_big,
             DT_RIGHT | DT_SINGLELINE,
         );
-
         draw_text_line(
             hdc,
-            "RIGHT STICK",
-            w - 160,
-            172,
-            w - 16,
-            186,
+            if st.lang == Lang::Ru { "ПРАВЫЙ СТИК" } else { "RIGHT STICK" },
+            right_wing_min,
+            stick_lbl_y,
+            w - margin,
+            stick_lbl_y + sx(15),
             GDI_TEXT_MUTED,
             st.font_label,
             DT_RIGHT | DT_SINGLELINE,
         );
-        let r_stick_txt = format!("X {:>3}   Y {:>3}", inp.rx, inp.ry);
+        let r_stick_txt = format!("X {:>3}  Y {:>3}", inp.rx, inp.ry);
         draw_text_line(
             hdc,
             &r_stick_txt,
-            w - 160,
-            188,
-            w - 16,
-            206,
+            right_wing_min,
+            stick_val_y,
+            w - margin,
+            stick_val_y + sx(18),
             GDI_TEXT_LIGHT,
             st.font_value,
             DT_RIGHT | DT_SINGLELINE,
         );
 
-        // Bottom live pressed-button & touchpad status strip
+        // Bottom live pressed-button readout (format_pressed_buttons already includes Touch1/Touch2!)
         let readout = if st.connected {
-            let mut touch_str = String::new();
-            for (idx, f) in inp.touch.iter().enumerate() {
-                if f.active {
-                    if !touch_str.is_empty() {
-                        touch_str.push_str(", ");
-                    }
-                    touch_str.push_str(&format!("F{}({},{})", idx + 1, f.x, f.y));
-                }
-            }
-            if touch_str.is_empty() {
-                format!("Pressed: {}", format_pressed_buttons(inp))
-            } else {
-                format!("Pressed: {}   |   Touch: {}", format_pressed_buttons(inp), touch_str)
-            }
+            let prefix = if st.lang == Lang::Ru { "Нажато" } else { "Pressed" };
+            format!("{prefix}: {}", format_pressed_buttons(inp))
         } else {
-            "Connect a Bluetooth DualSense to see live button presses, sticks & touchpad."
-                .to_string()
+            strings(st.lang).canvas_idle_hint.to_string()
         };
         draw_text_line(
             hdc,
             &readout,
-            14,
-            h - 24,
-            w - 14,
-            h - 4,
+            margin,
+            div_y + sx(2),
+            w - margin,
+            h - sx(2),
             if st.connected {
                 GDI_TEXT_LIGHT
             } else {
@@ -1371,17 +1400,19 @@ mod imp {
                 let h = (rc.bottom - rc.top).max(1);
 
                 let mem_dc = CreateCompatibleDC(hdc);
-                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-                let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-                if let Some(st) = ptr.as_ref() {
-                    paint_dualsense(mem_dc, w, h, st);
+                if !mem_dc.is_null() {
+                    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !mem_bmp.is_null() {
+                        let old_bmp = SelectObject(mem_dc, mem_bmp);
+                        if let Some(st) = ptr.as_ref() {
+                            paint_dualsense(mem_dc, w, h, st);
+                        }
+                        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(mem_bmp);
+                    }
+                    DeleteDC(mem_dc);
                 }
-
-                BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-                SelectObject(mem_dc, old_bmp);
-                DeleteObject(mem_bmp);
-                DeleteDC(mem_dc);
 
                 EndPaint(hwnd, &ps);
                 0
@@ -1404,6 +1435,8 @@ mod imp {
         y: i32,
         w: i32,
         h: i32,
+        dpi: u32,
+        lang: Lang,
     ) -> Hwnd {
         let cls = wide("DualSenseBridgePad2DCanvas");
         let wc = WndClassExW {
@@ -1414,7 +1447,7 @@ mod imp {
             cb_wnd_extra: 0,
             h_instance: h_inst,
             h_icon: null_mut(),
-            h_cursor: null_mut(),
+            h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
             hbr_background: null_mut(),
             lpsz_menu_name: null(),
             lpsz_class_name: cls.as_ptr(),
@@ -1438,13 +1471,18 @@ mod imp {
             null_mut(),
         );
         if !hwnd.is_null() {
-            let state_ptr = Box::into_raw(Box::new(CanvasState::new()));
+            let state_ptr = Box::into_raw(Box::new(CanvasState::new(dpi.max(96), lang)));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
         hwnd
     }
 
-    pub unsafe fn update_pad_canvas(hwnd: Hwnd, input: DualSenseInput, connected: bool) {
+    pub unsafe fn update_pad_canvas(
+        hwnd: Hwnd,
+        input: DualSenseInput,
+        connected: bool,
+        lang: Lang,
+    ) {
         if hwnd.is_null() {
             return;
         }
@@ -1452,10 +1490,22 @@ mod imp {
         if let Some(st) = ptr.as_mut() {
             st.input = input;
             st.connected = connected;
+            st.lang = lang;
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    pub unsafe fn set_pad_canvas_dpi(hwnd: Hwnd, dpi: u32) {
+        if hwnd.is_null() {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CanvasState;
+        if let Some(st) = ptr.as_mut() {
+            st.set_dpi(dpi);
             InvalidateRect(hwnd, null(), 0);
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{create_pad_canvas, update_pad_canvas};
+pub use imp::{create_pad_canvas, set_pad_canvas_dpi, shutdown_gdiplus, update_pad_canvas};

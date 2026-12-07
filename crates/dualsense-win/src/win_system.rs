@@ -1,5 +1,5 @@
-//! Windows OS integration: `usbip-win2` attach/detach, `HidHide` raw BT cloaking (so Death Stranding 2
-//! sees ONE wired DualSense!), 1ms multimedia timer + MMCSS `"Pro Audio"` real-time thread priority,
+//! Windows OS integration: `usbip-win2` attach/detach, `HidHide` raw BT cloaking (so games
+//! see ONE wired DualSense), 1ms multimedia timer + MMCSS `"Pro Audio"` real-time thread priority,
 //! single-instance mutex, and Windows Startup Registry toggle.
 
 use std::path::PathBuf;
@@ -25,6 +25,16 @@ impl WindowsDependencyStatus {
             usbip_exe: find_usbip_exe(),
             hidhide_cli: find_hidhide_cli(),
             opus_loaded,
+            opus_path,
+        }
+    }
+
+    /// Probes `usbip-win2` and `HidHide` without re-invoking `LoadLibraryW`/`FreeLibrary` on `opus.dll`.
+    pub fn probe_with_opus(opus_path: Option<String>) -> Self {
+        Self {
+            usbip_exe: find_usbip_exe(),
+            hidhide_cli: find_hidhide_cli(),
+            opus_loaded: opus_path.is_some(),
             opus_path,
         }
     }
@@ -160,7 +170,8 @@ if ($InstallHidHide) {{
         if (Get-Command winget -ErrorAction SilentlyContinue) {{
             Write-Host '      Trying winget install Nefarius.HidHide...' -ForegroundColor Gray
             $wp = Start-Process -FilePath 'winget' -ArgumentList 'install --id Nefarius.HidHide --exact --silent --accept-package-agreements --accept-source-agreements' -Wait -PassThru -NoNewWindow
-            if (($wp.ExitCode -eq 0 -or $wp.ExitCode -eq 3010) -and (Test-Path 'C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe')) {{
+            $hhCli = Join-Path $env:ProgramFiles 'Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe'
+            if (($wp.ExitCode -eq 0 -or $wp.ExitCode -eq 3010) -and (Test-Path $hhCli)) {{
                 $installedViaWinget = $true
                 $RebootRequired = $true
                 Write-Host '[OK]  HidHide installed via winget!' -ForegroundColor Green
@@ -213,7 +224,7 @@ exit 0
 /// Runs `usbip.exe attach -r 127.0.0.1 -b <bus_id>` (with `--tcp-port` when port != 3240).
 pub fn usbip_attach(port: u16, bus_id: &str) -> Result<String, String> {
     let exe = find_usbip_exe().ok_or_else(|| {
-        "usbip-win2 not installed (run scripts/windows/setup-windows-deps.ps1)".to_string()
+        "usbip-win2 not installed (click 'Install Drivers' on the Main tab)".to_string()
     })?;
 
     let mut cmd = Command::new(&exe);
@@ -249,8 +260,11 @@ pub fn usbip_attach(port: u16, bus_id: &str) -> Result<String, String> {
     }
 }
 
-/// Checks whether `bt_instance_id` is already hidden and `DualSenseBridge.exe` is whitelisted in HidHide.
+/// Checks whether `bt_instance_id` is already hidden, cloaking is ON, AND `DualSenseBridge.exe` is whitelisted in HidHide.
 pub fn is_bt_cloaked_in_hidhide(bt_instance_id: &str) -> bool {
+    if bt_instance_id.trim().is_empty() {
+        return false;
+    }
     let Some(cli) = find_hidhide_cli() else {
         return false;
     };
@@ -267,20 +281,43 @@ pub fn is_bt_cloaked_in_hidhide(bt_instance_id: &str) -> bool {
     if !list_txt.contains(&bt_instance_id.to_ascii_uppercase()) {
         return false;
     }
+    // Verify cloak is actually active
     let mut cmd2 = Command::new(&cli);
     cmd2.arg("--cloak-state");
     hide_console_window(&mut cmd2);
-    if let Ok(out2) = cmd2.output() {
-        let st = String::from_utf8_lossy(&out2.stdout).to_ascii_lowercase();
-        if st.contains("off") || st.contains("false") {
-            return false;
+    let Ok(out2) = cmd2.output() else {
+        return false;
+    };
+    if !out2.status.success() {
+        return false;
+    }
+    let st = String::from_utf8_lossy(&out2.stdout).to_ascii_lowercase();
+    if st.contains("off") || st.contains("false") || (!st.contains("on") && !st.contains("true")) {
+        return false;
+    }
+    // Verify our own executable is registered in HidHide's application whitelist
+    if let Ok(self_exe) = std::env::current_exe() {
+        let mut cmd3 = Command::new(&cli);
+        cmd3.arg("--app-list");
+        hide_console_window(&mut cmd3);
+        if let Ok(out3) = cmd3.output() {
+            if out3.status.success() {
+                let apps = String::from_utf8_lossy(&out3.stdout).to_ascii_uppercase();
+                let exe_name = self_exe
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_uppercase())
+                    .unwrap_or_default();
+                if !exe_name.is_empty() && !apps.contains(&exe_name) {
+                    return false;
+                }
+            }
         }
     }
     true
 }
 
 /// Whitelists our own `DualSenseBridge.exe` in HidHide and hides the raw Bluetooth HID instance
-/// from Death Stranding 2 / Steam / Windows GameInput so games ONLY see our virtual wired DualSense!
+/// from Steam / Windows GameInput / games so they ONLY see our virtual wired DualSense!
 pub fn hidhide_cloak_bt_device(bt_instance_id: &str) -> Result<String, String> {
     let cli = find_hidhide_cli().ok_or_else(|| {
         "HidHide not installed (optional, recommended so games & Steam only see 1 DualSense)"
@@ -351,6 +388,8 @@ pub struct RealtimeAudioGuard {
     avrt_lib: *mut std::ffi::c_void,
     #[cfg(target_os = "windows")]
     revert_fn: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+    #[cfg(target_os = "windows")]
+    timer_period_set: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -359,6 +398,7 @@ mod win_rt {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
 
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
     const KEY_SET_VALUE: u32 = 0x0002;
@@ -550,11 +590,18 @@ mod win_rt {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    /// Elevates the current thread to `THREAD_PRIORITY_HIGHEST` to minimize input/trigger scheduling jitter.
+    pub fn set_current_thread_priority_highest() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+
     impl RealtimeAudioGuard {
         pub fn enter() -> Self {
             disable_power_throttling();
             unsafe {
-                timeBeginPeriod(1);
+                let timer_period_set = timeBeginPeriod(1) == 0;
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
                 let avrt_name = wide_nul("avrt.dll");
@@ -581,6 +628,7 @@ mod win_rt {
                     mmcss_handle,
                     avrt_lib,
                     revert_fn,
+                    timer_period_set,
                 }
             }
         }
@@ -597,7 +645,9 @@ mod win_rt {
                 if !self.avrt_lib.is_null() {
                     FreeLibrary(self.avrt_lib);
                 }
-                timeEndPeriod(1);
+                if self.timer_period_set {
+                    timeEndPeriod(1);
+                }
             }
         }
     }
@@ -628,6 +678,12 @@ mod win_rt {
     }
 
     pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
+        let exe_cmd = if enable {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            Some(format!("\"{}\" --minimized", exe.display()))
+        } else {
+            None
+        };
         let subkey = wide_nul(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let val_name = wide_nul("DualSenseBridge");
         let mut hkey: isize = 0;
@@ -635,9 +691,7 @@ mod win_rt {
         if rc != 0 {
             return Err(format!("RegOpenKeyExW failed ({rc})"));
         }
-        let res = if enable {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd_str = format!("\"{}\" --minimized", exe.display());
+        let res = if let Some(cmd_str) = exe_cmd {
             let w_val = wide_nul(&cmd_str);
             let byte_len = (w_val.len() * 2) as u32;
             let rc2 = unsafe {
@@ -771,29 +825,9 @@ mod win_rt {
         }
     }
 
-    /// Runs `HidHideCLI` elevated via UAC `"runas"` to whitelist `DualSenseBridge.exe` and cloak
-    /// the raw Bluetooth DualSense HID instance so Steam/games never double-access the controller.
-    #[allow(dead_code)]
-    pub fn hidhide_cloak_bt_elevated(bt_instance_id: &str) -> Result<String, String> {
-        let cli = find_hidhide_cli().ok_or_else(|| "HidHide not installed.".to_string())?;
-        let self_exe = std::env::current_exe()
-            .map_err(|e| format!("current_exe failed: {e}"))?
-            .display()
-            .to_string();
-
-        let esc = |s: &str| s.replace('\'', "''");
-        let script = format!(
-            "$ErrorActionPreference='Stop'\r\n\
-             & '{}' --app-reg '{}'\r\n\
-             & '{}' --dev-hide '{}'\r\n\
-             & '{}' --cloak-on\r\n",
-            esc(&cli.display().to_string()),
-            esc(&self_exe),
-            esc(&cli.display().to_string()),
-            esc(bt_instance_id),
-            esc(&cli.display().to_string()),
-        );
-        let script_path = std::env::temp_dir().join("DualSenseBridge-HidHideCloak.ps1");
+    fn run_elevated_ps1_hidden(script_name: &str, script: &str) -> Result<u32, String> {
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("{script_name}-{pid}.ps1"));
         std::fs::write(&script_path, script)
             .map_err(|e| format!("Failed to write HidHide helper script: {e}"))?;
 
@@ -847,10 +881,55 @@ mod win_rt {
             }
         }
         let _ = std::fs::remove_file(&script_path);
-        if exit_code == 0 {
+        Ok(exit_code)
+    }
+
+    /// Runs `HidHideCLI` elevated via UAC `"runas"` to whitelist `DualSenseBridge.exe` and cloak
+    /// the raw Bluetooth DualSense HID instance so Steam/games never double-access the controller.
+    #[allow(dead_code)]
+    pub fn hidhide_cloak_bt_elevated(bt_instance_id: &str) -> Result<String, String> {
+        let cli = find_hidhide_cli().ok_or_else(|| "HidHide not installed.".to_string())?;
+        let self_exe = std::env::current_exe()
+            .map_err(|e| format!("current_exe failed: {e}"))?
+            .display()
+            .to_string();
+
+        let esc = |s: &str| s.replace('\'', "''");
+        let c = esc(&cli.display().to_string());
+        let script = format!(
+            "& '{c}' --app-reg '{}'\r\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\r\n\
+             & '{c}' --dev-hide '{}'\r\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\r\n\
+             & '{c}' --cloak-on\r\n\
+             exit $LASTEXITCODE\r\n",
+            esc(&self_exe),
+            esc(bt_instance_id),
+        );
+        let code = run_elevated_ps1_hidden("DualSenseBridge-HidHideCloak", &script)?;
+        if code == 0 {
             Ok(format!("Cloaked raw BT HID ({bt_instance_id})"))
         } else {
-            Err(format!("Elevated HidHideCLI exited with code {exit_code}"))
+            Err(format!("Elevated HidHideCLI exited with code {code}"))
+        }
+    }
+
+    /// Runs `HidHideCLI --dev-unhide` elevated via UAC `"runas"` as fallback when non-elevated uncloak fails.
+    #[allow(dead_code)]
+    pub fn hidhide_uncloak_bt_elevated(bt_instance_id: &str) -> Result<String, String> {
+        let cli = find_hidhide_cli().ok_or_else(|| "HidHide not installed.".to_string())?;
+        let esc = |s: &str| s.replace('\'', "''");
+        let c = esc(&cli.display().to_string());
+        let script = format!(
+            "& '{c}' --dev-unhide '{}'\r\n\
+             exit $LASTEXITCODE\r\n",
+            esc(bt_instance_id),
+        );
+        let code = run_elevated_ps1_hidden("DualSenseBridge-HidHideUncloak", &script)?;
+        if code == 0 {
+            Ok(format!("Uncloaked raw BT HID ({bt_instance_id})"))
+        } else {
+            Err(format!("Elevated HidHideCLI uncloak exited with code {code}"))
         }
     }
 }
@@ -858,6 +937,8 @@ mod win_rt {
 #[cfg(not(target_os = "windows"))]
 mod win_rt {
     use super::*;
+
+    pub fn set_current_thread_priority_highest() {}
 
     impl RealtimeAudioGuard {
         pub fn enter() -> Self {
@@ -906,12 +987,18 @@ mod win_rt {
     pub fn hidhide_cloak_bt_elevated(_bt_instance_id: &str) -> Result<String, String> {
         Err("HidHide is only supported on Windows.".into())
     }
+
+    #[allow(dead_code)]
+    pub fn hidhide_uncloak_bt_elevated(_bt_instance_id: &str) -> Result<String, String> {
+        Err("HidHide is only supported on Windows.".into())
+    }
 }
 
 #[allow(unused_imports)]
 pub use win_rt::{
-    disable_power_throttling, hidhide_cloak_bt_elevated, install_windows_drivers,
-    is_start_with_windows_enabled, set_start_with_windows, HighResWaitTimer, SingleInstanceGuard,
+    disable_power_throttling, hidhide_cloak_bt_elevated, hidhide_uncloak_bt_elevated,
+    install_windows_drivers, is_start_with_windows_enabled, set_current_thread_priority_highest,
+    set_start_with_windows, HighResWaitTimer, SingleInstanceGuard,
 };
 
 #[cfg(test)]

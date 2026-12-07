@@ -182,10 +182,20 @@ mod imp {
 
     impl DynOpusSpeakerEncoder {
         pub fn encode_480_stereo(&mut self, pcm_480: &[f32; 960]) -> Option<[u8; 200]> {
-            let mut out = [0u8; 200];
-            let n = unsafe {
-                (self.encode_float)(self.raw, pcm_480.as_ptr(), 480, out.as_mut_ptr(), 200)
+            // Guard against libopus's pure-silence shortcut emitting <200B / TOC=0xF7 frames:
+            // inject inaudible -120 dBFS alternating 1e-6 dither if the frame is exact digital zero.
+            let all_zero = pcm_480.iter().all(|&s| s == 0.0);
+            let mut dithered = [0.0f32; 960];
+            let src_ptr = if all_zero {
+                for (i, s) in dithered.iter_mut().enumerate() {
+                    *s = if (i & 1) == 0 { 1.0e-6 } else { -1.0e-6 };
+                }
+                dithered.as_ptr()
+            } else {
+                pcm_480.as_ptr()
             };
+            let mut out = [0u8; 200];
+            let n = unsafe { (self.encode_float)(self.raw, src_ptr, 480, out.as_mut_ptr(), 200) };
             // DualSense strictly requires exact 200-byte single-frame 10 ms CBR CELT packets (TOC=0xF4).
             if n == 200 {
                 Some(out)

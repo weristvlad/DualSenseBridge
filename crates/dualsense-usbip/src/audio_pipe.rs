@@ -2,7 +2,8 @@
 //! plus PS5-Native State Piggybacking (`0x90 0x3F` embedded in `0x36` while streaming!).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use dualsense_core::crc::{fill_crc, SEED_BT_OUTPUT};
@@ -64,8 +65,10 @@ pub type OpusEncodeCallback = Box<dyn FnMut(&[f32; 960]) -> Option<[u8; 200]> + 
 /// Lock-free-friendly elastic 4-channel UAC audio -> BT haptics + Opus speaker + BT mic pipeline.
 pub struct BridgeAudioPipeline {
     haptics_in: Mutex<HapticsRing>,
+    haptic_ready: Condvar,
     speaker_in: Mutex<SpeakerQueue>,
     mic_out: Mutex<VecDeque<i16>>,
+    drop_counter: AtomicU64,
 }
 
 struct HapticsRing {
@@ -112,6 +115,7 @@ impl BridgeAudioPipeline {
                 last_push: None,
                 peak_meter: 0.0,
             }),
+            haptic_ready: Condvar::new(),
             speaker_in: Mutex::new(SpeakerQueue {
                 accum: [0.0; 1024],
                 accum_pos: 0,
@@ -122,6 +126,31 @@ impl BridgeAudioPipeline {
                 last_audible: None,
             }),
             mic_out: Mutex::new(VecDeque::with_capacity(9600)),
+            drop_counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn drop_count(&self) -> u64 {
+        self.drop_counter.load(Ordering::Relaxed)
+    }
+
+    pub fn notify_all(&self) {
+        self.haptic_ready.notify_all();
+    }
+
+    /// Blocks cleanly until at least `needed_stereo` 3 kHz stereo frames are ready or `timeout` elapses.
+    /// Returns the number of stereo 3 kHz samples currently buffered.
+    pub fn wait_haptic_ready(&self, needed_stereo: usize, timeout: Duration) -> usize {
+        let Ok(guard) = self.haptics_in.lock() else {
+            return 0;
+        };
+        let avail = guard.samples_3khz.len() / 2;
+        if avail >= needed_stereo {
+            return avail;
+        }
+        match self.haptic_ready.wait_timeout(guard, timeout) {
+            Ok((g, _)) => g.samples_3khz.len() / 2,
+            Err(_) => 0,
         }
     }
 
@@ -197,9 +226,17 @@ impl BridgeAudioPipeline {
             }
             // Fast attack / smooth release peak meter for live diagnostics
             h.peak_meter = (h.peak_meter * 0.92).max(block_peak);
+            let mut dropped_h = false;
             while h.samples_3khz.len() > h.max_samples_3khz {
                 h.samples_3khz.pop_front();
                 h.samples_3khz.pop_front();
+                dropped_h = true;
+            }
+            if dropped_h {
+                self.drop_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if h.samples_3khz.len() >= 64 {
+                self.haptic_ready.notify_one();
             }
         }
 
@@ -238,8 +275,13 @@ impl BridgeAudioPipeline {
                         if let Some(ref mut enc) = s.encoder {
                             if let Some(pkt) = enc(&out_480) {
                                 s.encoded_frames.push_back(pkt);
+                                let mut dropped_s = false;
                                 while s.encoded_frames.len() > 4 {
                                     s.encoded_frames.pop_front();
+                                    dropped_s = true;
+                                }
+                                if dropped_s {
+                                    self.drop_counter.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -378,11 +420,10 @@ impl BridgeAudioPipeline {
     }
 
     /// Takes `count` consecutive 200-byte CELT Opus frames (1 for `0x36`, 2 for `0x39`), or `None` if silent/unprimed.
-    /// Primes to `count + 1` (matching `ds5-bt-haptics` `Speaker.cs`) so double-frame `0x39` bursts
-    /// don't immediately underrun into back-to-back `0x36` + `0x32` writes on gunshot onset!
+    /// Primes strictly to `count` frames (eliminating the extra +10.7..21.3 ms speaker-behind-haptics A/V desync).
     pub fn take_opus_frames(&self, count: usize) -> Option<Vec<u8>> {
         let mut s = self.speaker_in.lock().ok()?;
-        let prime_target = (count + 1).min(4);
+        let prime_target = count.clamp(1, 3);
         if !s.primed && s.encoded_frames.len() < prime_target {
             return None;
         }
@@ -550,10 +591,14 @@ impl BtProtocolState {
         hap_64: &[i8; 64],
         opus_200: Option<&[u8; 200]>,
     ) -> [u8; 398] {
-        let usb_patched = patch_usb_output_0x02(usb_0x02, opts, battery_percent);
+        let full = patch_usb_output_0x02_ext(usb_0x02, opts, battery_percent, true);
+        let mut usb_patched = [0u8; 63];
+        usb_patched.copy_from_slice(&full[..63]);
         let seq = self.next_seq();
-        let ctr = self.pkt_counter;
+        // Consistent pre-increment across ALL audio/haptics builders (0x32, 0x36, 0x39)
+        // so transitions never jump +4 or repeat delta=0!
         self.pkt_counter = self.pkt_counter.wrapping_add(1);
+        let ctr = self.pkt_counter;
         bt_build_audio_0x36_with_state(
             seq,
             ctr,
@@ -575,8 +620,8 @@ impl BtProtocolState {
         opus_200: &[u8; 200],
     ) -> [u8; 398] {
         let seq = self.next_seq();
-        let ctr = self.pkt_counter;
         self.pkt_counter = self.pkt_counter.wrapping_add(1);
+        let ctr = self.pkt_counter;
         bt_build_audio_0x36(seq, ctr, buf_len, headphones, mic_enabled, hap_64, opus_200)
     }
 
@@ -589,7 +634,6 @@ impl BtProtocolState {
         opus_400: &[u8; 400],
     ) -> [u8; 547] {
         let seq = self.next_seq();
-        // Pre-increment by 2 to match DS5Dongle (`audio.cpp:175`) & ds5-bt-haptics (`Protocol.cs:119-120`)
         self.pkt_counter = self.pkt_counter.wrapping_add(2);
         let ctr = self.pkt_counter;
         bt_build_audio_0x39(seq, ctr, buf_len, headphones, mic_enabled, hap_128, opus_400)
@@ -602,15 +646,15 @@ impl BtProtocolState {
         frames: &[i8],
     ) -> [u8; 142] {
         let seq = self.next_seq();
-        let ctr = self.pkt_counter;
         let step = if frames.len() > 64 { 2 } else { 1 };
         self.pkt_counter = self.pkt_counter.wrapping_add(step);
+        let ctr = self.pkt_counter;
         bt_build_haptics_0x32(seq, ctr, buf_len, mic_enabled, frames)
     }
 
     /// Builds a `0x31` speaker/headphone volume + mute packet synced from Windows UAC Feature Unit 2.
     pub fn build_bt_volume_0x31(&mut self, spk_vol_0_100: u8, muted: bool) -> [u8; 78] {
-        self.build_bt_volume_0x31_ex(spk_vol_0_100, muted, false, true)
+        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, false, false, true)
     }
 
     /// Extended volume/mute `0x31` builder that preserves hardware `MicMute` (bit 4 of `c[9]`) so
@@ -622,6 +666,21 @@ impl BtProtocolState {
         mic_muted: bool,
         include_volume: bool,
     ) -> [u8; 78] {
+        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, mic_muted, false, include_volume)
+    }
+
+    /// Full volume/mute `0x31` builder with headphone-jack awareness:
+    /// - Scales 3.5 mm headphone gain to full DualSense range (`0..=127`)
+    /// - Maps speaker volume above DualSense's audible floor (`0` or `0x3D..=0x64`)
+    /// - Avoids toggling `HeadphoneMute` (`0x40`) during silent speaker auto-mute when 3.5 mm headphones are plugged in.
+    pub fn build_bt_volume_0x31_full(
+        &mut self,
+        spk_vol_0_100: u8,
+        muted: bool,
+        mic_muted: bool,
+        headphones_plugged: bool,
+        include_volume: bool,
+    ) -> [u8; 78] {
         let mut pkt = [0u8; 78];
         pkt[0] = 0x31;
         pkt[1] = self.next_seq() << 4;
@@ -629,12 +688,39 @@ impl BtProtocolState {
         let c = &mut pkt[3..50];
         if include_volume {
             c[0] = 0x10 | 0x20; // AllowHeadphoneVolume | AllowSpeakerVolume
-            let v = spk_vol_0_100.min(100);
-            c[4] = v;
-            c[5] = v;
+            let v = spk_vol_0_100.min(100) as u16;
+            c[4] = ((v * 127) / 100) as u8;
+            c[5] = if v == 0 {
+                0
+            } else {
+                (61 + ((v * 39) / 100)) as u8
+            };
         }
         c[1] = 0x02; // AllowAudioMute
-        c[9] = (if muted { 0x60 } else { 0x00 }) | (if mic_muted { 0x10 } else { 0x00 });
+        let audio_mute_bits = if muted {
+            if headphones_plugged && !include_volume {
+                0x20 // SpeakerMute only (prevents 3.5 mm headphone relay click)
+            } else {
+                0x60 // SpeakerMute | HeadphoneMute
+            }
+        } else {
+            0x00
+        };
+        c[9] = audio_mute_bits | (if mic_muted { 0x10 } else { 0x00 });
+        fill_crc(SEED_BT_OUTPUT, &mut pkt);
+        pkt
+    }
+
+    /// Unlocks Bluetooth lightbar control (`lightbar_setup = 0x02` LightOut) so USB-targeted
+    /// games can immediately set custom RGB without sending `valid_flag2 = 0x02`.
+    pub fn build_bt_lightbar_unlock_0x31(&mut self) -> [u8; 78] {
+        let mut pkt = [0u8; 78];
+        pkt[0] = 0x31;
+        pkt[1] = self.next_seq() << 4;
+        pkt[2] = 0x10;
+        let c = &mut pkt[3..50];
+        c[38] = 0x02; // valid_flag2: AllowLightbarSetup
+        c[41] = 0x02; // lightbar_setup: LightOut (unlocks RGB control)
         fill_crc(SEED_BT_OUTPUT, &mut pkt);
         pkt
     }
@@ -696,9 +782,10 @@ pub fn patch_usb_output_0x02_ext(
     let c = &mut out[1..48];
 
     // Guard active 3 kHz HD Haptics against stray zero-motor classic rumble polls from Steam/GameInput
+    // (clears both UseRumbleNotHaptics2 0x08 AND EnableImprovedRumbleEmulation 0x04!)
     if haptics_active && c[2] == 0 && c[3] == 0 {
         c[0] &= !0x03;  // Clear EnableRumbleEmulation | UseRumbleNotHaptics
-        c[38] &= !0x08; // Clear UseRumbleNotHaptics2
+        c[38] &= !0x0C; // Clear UseRumbleNotHaptics2 | EnableImprovedRumbleEmulation
         if (c[1] & 0x02) != 0 {
             c[9] &= !0x84; // Clear HapticPowerSave | HapticMute
         }

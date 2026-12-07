@@ -176,6 +176,16 @@ impl IsoScheduler {
     }
 
     fn run_loop(origin: Instant, state: Arc<(Mutex<IsoQueueState>, Condvar)>) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentThread() -> *mut std::ffi::c_void;
+                fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+            }
+            const THREAD_PRIORITY_HIGHEST: i32 = 2;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
         let (lock, cvar) = &*state;
         loop {
             let mut guard = match lock.lock() {
@@ -362,7 +372,7 @@ impl VirtualDualSense {
         }
         if urb.dir_in {
             let bytes = reply.unwrap_or_default();
-            let send_len = bytes.len().min(w_length);
+            let send_len = bytes.len().min(w_length).min(urb.buffer_length);
             conn.complete(&urb, STATUS_OK, &bytes[..send_len], 0);
         } else {
             conn.complete(&urb, STATUS_OK, &[], urb.out_data.len());
@@ -679,7 +689,13 @@ impl UsbIpDevice for VirtualDualSense {
         if let Ok(mut a) = self.audio_ctrl.lock() {
             a.alt = [0; 4];
         }
-        self.audio_streaming.store(false, AtomicOrd::Relaxed);
-        self.mic_streaming.store(false, AtomicOrd::Relaxed);
+        let was_audio = self.audio_streaming.swap(false, AtomicOrd::Relaxed);
+        let was_mic = self.mic_streaming.swap(false, AtomicOrd::Relaxed);
+        if was_audio {
+            (self.hooks.interface_changed)(1, 0);
+        }
+        if was_mic {
+            (self.hooks.interface_changed)(2, 0);
+        }
     }
 }

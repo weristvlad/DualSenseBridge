@@ -15,8 +15,9 @@ Windows games that use Sony's native PC controller SDK (`libScePad`) normally re
 - **Bluetooth Mic Duplex** — optional controller microphone forwarding (`0xD4` Opus → USB mic)
 - **Gyro, Accelerometer & Touchpad** — factory IMU calibration (`0x05`) and 2-finger capacitive touchpad
 - **Lightbar & Player LEDs** — game-native dynamic RGB, battery gradient, or static color
-- **Minimal Native Win32 UI** — Dark-Mode Settings, System Tray icon (click to open), and a 2D Hardware Test tab (buttons, sticks, triggers, sound & haptics)
-- **Built-in GitHub Auto-Updater** — checks GitHub Releases automatically (or via **Check Updates** / Tray menu), downloads `DualSenseBridge-Setup-x64.exe`, and updates in-place
+- **Bluetooth Adapter & Link Health Checker** — detects weak/older BT adapters (`LMP` version, counterfeit CSR8510, USB 3.0 interference, co-connected BT audio) and live packet jitter/latency, with a 1-click **Weak-BT Auto-Optimization** preset
+- **Minimal 3-Tab Native Win32 UI (EN / RU)** — DPI-aware Dark-Mode UI split into **Main** (connection & BT health), **Settings** (2×2 grouped controls + instant English/Russian toggle), and **Test** (anti-aliased DualSense vector live tester), plus System Tray click-to-open
+- **Built-in GitHub Auto-Updater** — checks GitHub Releases automatically (or via **Check Updates** / Tray menu), verifies download integrity, and updates in-place
 
 ## Quick Start (Windows)
 

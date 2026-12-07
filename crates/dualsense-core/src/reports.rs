@@ -215,16 +215,12 @@ pub fn classify_input_packet(raw: &[u8], transport: Transport) -> IncomingPacket
             // while standard gamepad state packets have (raw[1] & 0x0F) == 0x01 and valid 0xA1 CRC
             // with plausible stick/dpad values (dpad <= 8).
             let low_nibble = raw[1] & 0x0F;
+            let has_audio_bit = ((raw[1] >> 1) & 1) != 0;
             let dpad_if_state = if raw.len() > 9 { raw[9] & 0x0F } else { 0xFF };
-            if low_nibble != 0x01 || dpad_if_state > 8 {
+            if has_audio_bit || low_nibble != 0x01 || dpad_if_state > 8 {
                 IncomingPacketKind::BtMicOpus
             } else {
-                // Still check if raw[2] is a sub-packet marker (0x00 or audio length) vs stick X
-                if raw[2] == 0x00 && raw[4] != 0x80 {
-                    IncomingPacketKind::BtMicOpus
-                } else {
-                    IncomingPacketKind::State
-                }
+                IncomingPacketKind::State
             }
         }
         (_, REPORT_INPUT_USB) | (_, REPORT_INPUT_BT) => IncomingPacketKind::State,

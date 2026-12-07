@@ -277,19 +277,25 @@ mod tests {
         assert_eq!(init_pkt[42], 0x00); // HapticLowPassFilter off
         assert!(verify_crc(SEED_BT_OUTPUT, &init_pkt));
 
-        // Verify active HD haptics guard strips stray zero-motor UseRumbleNotHaptics polls
+        // Verify active HD haptics guard strips stray zero-motor UseRumbleNotHaptics + ImprovedRumble polls
         let mut stray_poll = [0u8; 64];
         stray_poll[0] = 0x02;
         stray_poll[1] = 0x03; // EnableRumbleEmulation | UseRumbleNotHaptics
-        stray_poll[39] = 0x08; // UseRumbleNotHaptics2
+        stray_poll[39] = 0x0C; // UseRumbleNotHaptics2 | EnableImprovedRumbleEmulation
         let guarded = patch_usb_output_0x02_ext(&stray_poll, &BridgeAudioOptions::default(), 80, true);
         assert_eq!(guarded[1] & 0x03, 0);
-        assert_eq!(guarded[39] & 0x08, 0);
+        assert_eq!(guarded[39] & 0x0C, 0);
 
-        // Verify 0x39 pre-increment pkt_counter matches DS5Dongle & ds5-bt-haptics
+        // Verify consistent pre-increment pkt_counter across 0x39 <-> 0x32 <-> 0x36 transitions
         let mut proto3 = BtProtocolState::new();
         let pkt39 = proto3.build_bt_0x39(36, false, false, &[0i8; 128], &[0u8; 400]);
         assert_eq!(pkt39[9], 2);
+        let pkt32_2 = proto3.build_bt_0x32_haptics(36, false, &[0i8; 128]);
+        assert_eq!(pkt32_2[7], 4);
+        let pkt36_1 = proto3.build_bt_0x36(36, false, false, &[0i8; 64], &[0u8; 200]);
+        assert_eq!(pkt36_1[10], 5);
+        let pkt39_2 = proto3.build_bt_0x39(36, false, false, &[0i8; 128], &[0u8; 400]);
+        assert_eq!(pkt39_2[9], 7);
 
         drop(s);
         srv.stop();

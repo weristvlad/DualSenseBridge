@@ -42,9 +42,11 @@ pub enum UpdateCheckOutcome {
 /// Parses a SemVer string like `"0.1.0"`, `"v0.2.1"`, or `"v1.0.0-beta.1"` into `(major, minor, patch, is_prerelease)`.
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, bool)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, is_pre) = match trimmed.split_once(['-', '+']) {
-        Some((c, suffix)) => (c, trimmed.contains('-') && !suffix.is_empty()),
-        None => (trimmed, false),
+    // Strip build metadata (`+...`) first so `"1.0.0+build-1"` is NOT treated as a prerelease
+    let no_build = trimmed.split_once('+').map(|(c, _)| c).unwrap_or(trimmed);
+    let (core, is_pre) = match no_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (no_build, false),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
@@ -111,6 +113,16 @@ fn extract_json_string(json: &str, key: &str, from_idx: usize) -> Option<(String
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
+                    b'u' if i + 4 < bytes.len() => {
+                        if let Ok(hex_s) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
+                            if let Ok(cp) = u32::from_str_radix(hex_s, 16) {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                                i += 4;
+                            }
+                        }
+                    }
                     other => out.push(other as char),
                 }
                 i += 1;
@@ -182,8 +194,11 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
         while let Some((dl_url, next_pos)) =
             extract_json_string(json, "browser_download_url", cursor)
         {
-            // Look back within a small window (~2000 bytes) for the matching asset `"name"` & `"size"`
-            let win_start = next_pos.saturating_sub(2500).max(assets_pos);
+            // Look back within a safe UTF-8 char-boundary window (~2500 bytes) for the matching asset `"name"` & `"size"`
+            let mut win_start = next_pos.saturating_sub(2500).max(assets_pos);
+            while win_start > assets_pos && !json.is_char_boundary(win_start) {
+                win_start -= 1;
+            }
             let window = &json[win_start..next_pos];
             // Find the last `"name"` in this asset object before `browser_download_url`
             let mut last_name: Option<String> = None;
@@ -264,6 +279,7 @@ mod imp {
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_URL: u32 = 34;
     const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
     const SW_SHOWNORMAL: i32 = 1;
 
@@ -322,6 +338,12 @@ mod imp {
             lpdwBufferLength: *mut u32,
             lpdwIndex: *mut u32,
         ) -> i32;
+        fn WinHttpQueryOption(
+            hInternet: Hinternet,
+            dwOption: u32,
+            lpBuffer: *mut c_void,
+            lpdwBufferLength: *mut u32,
+        ) -> i32;
         fn WinHttpReadData(
             hRequest: Hinternet,
             lpBuffer: *mut c_void,
@@ -363,14 +385,24 @@ mod imp {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    fn wide_os(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
     fn split_https_url(url: &str) -> Result<(String, String), String> {
         let rest = url
             .strip_prefix("https://")
             .ok_or_else(|| "Only HTTPS URLs are allowed".to_string())?;
-        match rest.find('/') {
-            Some(idx) => Ok((rest[..idx].to_string(), rest[idx..].to_string())),
-            None => Ok((rest.to_string(), "/".to_string())),
-        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host = rest[..end].to_string();
+        let path = if end < rest.len() && rest.as_bytes()[end] == b'/' {
+            rest[end..].to_string()
+        } else if end < rest.len() {
+            format!("/{}", &rest[end..])
+        } else {
+            "/".to_string()
+        };
+        Ok((host, path))
     }
 
     fn winhttp_get<F>(url: &str, accept: &str, mut on_chunk: F) -> Result<(u32, u64), String>
@@ -458,17 +490,46 @@ mod imp {
             }
         }
 
+        // Verify final URL after any HTTPS redirects still belongs strictly to GitHub
+        let mut final_url_buf = [0u16; 1024];
+        let mut final_url_bytes = (final_url_buf.len() * 2) as u32;
+        let got_final = unsafe {
+            WinHttpQueryOption(
+                req.0,
+                WINHTTP_OPTION_URL,
+                final_url_buf.as_mut_ptr() as *mut c_void,
+                &mut final_url_bytes,
+            ) != 0
+        };
+        if got_final {
+            let units = ((final_url_bytes as usize) / 2).min(final_url_buf.len());
+            let end = final_url_buf[..units]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(units);
+            let final_url = String::from_utf16_lossy(&final_url_buf[..end]);
+            if !is_trusted_github_url(&final_url) {
+                return Err("Untrusted HTTPS redirect target rejected.".into());
+            }
+        }
+
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
-        unsafe {
-            let _ = WinHttpQueryHeaders(
+        let got_status = unsafe {
+            WinHttpQueryHeaders(
                 req.0,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 null(),
                 &mut status as *mut u32 as *mut c_void,
                 &mut status_len,
                 null_mut(),
-            );
+            ) != 0
+        };
+        if !got_status {
+            return Err(format!(
+                "Failed reading HTTP status (WinHTTP error {})",
+                unsafe { GetLastError() }
+            ));
         }
 
         let mut content_len: u32 = 0;
@@ -512,6 +573,12 @@ mod imp {
             }
             downloaded += got as u64;
             on_chunk(&buf[..got as usize], downloaded, total)?;
+        }
+
+        if total > 0 && downloaded != total {
+            return Err(format!(
+                "Download truncated ({downloaded} / {total} bytes)."
+            ));
         }
 
         Ok((status, downloaded))
@@ -572,7 +639,8 @@ mod imp {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
             .collect();
-        let dest = std::env::temp_dir().join(format!("DualSenseBridge-Setup-v{safe_ver}.exe"));
+        let pid = std::process::id();
+        let dest = std::env::temp_dir().join(format!("DualSenseBridge-Setup-v{safe_ver}-{pid}.exe"));
         let mut file = File::create(&dest)
             .map_err(|e| format!("Failed creating temporary updater file: {e}"))?;
 
@@ -601,15 +669,16 @@ mod imp {
             }
         };
 
-        if status != 200 || bytes_written < 256 * 1024 || &magic != b"MZ" {
+        let size_mismatch = expected_total > 0 && bytes_written != expected_total;
+        if status != 200 || bytes_written < 256 * 1024 || &magic != b"MZ" || size_mismatch {
             let _ = std::fs::remove_file(&dest);
             return Err(format!(
-                "Downloaded installer looks invalid (HTTP {status}, {bytes_written} bytes)."
+                "Downloaded installer looks invalid or incomplete (HTTP {status}, {bytes_written} bytes, expected {expected_total})."
             ));
         }
 
         let verb = wide("open");
-        let path_w = wide(&dest.display().to_string());
+        let path_w = wide_os(dest.as_os_str());
         let rc = unsafe {
             ShellExecuteW(
                 null_mut(),
@@ -674,6 +743,7 @@ mod tests {
     fn test_semver_comparison() {
         assert_eq!(parse_semver("v0.1.0"), Some((0, 1, 0, false)));
         assert_eq!(parse_semver("0.2.1-beta"), Some((0, 2, 1, true)));
+        assert_eq!(parse_semver("1.0.0+build-1"), Some((1, 0, 0, false)));
         assert!(is_newer_version("0.1.0", "0.1.1"));
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(is_newer_version("0.1.0", "1.0.0"));
@@ -688,7 +758,7 @@ mod tests {
         let sample = r#"{
             "tag_name": "v0.2.0",
             "html_url": "https://github.com/weristvlad/DualSenseBridge/releases/tag/v0.2.0",
-            "body": "Fixes & improvements:\n- Better triggers\n- Tray icon",
+            "body": "Fixes & improvements:\n- Better triggers \u2014 low latency\n- \u0420\u0443\u0441\u0441\u043a\u0438\u0439 + Tray",
             "assets": [
                 {
                     "name": "SHA256SUMS.txt",
@@ -708,7 +778,9 @@ mod tests {
         assert_eq!(info.installer_name.as_deref(), Some("DualSenseBridge-Setup-x64.exe"));
         assert_eq!(info.installer_size, 36700160);
         assert!(info.installer_url.as_deref().unwrap().ends_with("DualSenseBridge-Setup-x64.exe"));
-        assert!(info.notes.contains("Better triggers"));
-        assert!(is_newer_version(APP_VERSION, &info.version));
+        assert!(info.notes.contains("Better triggers — low latency"));
+        assert!(info.notes.contains("Русский"));
+        assert!(is_newer_version("0.1.0", &info.version));
+        assert!(is_newer_version(APP_VERSION, "99.0.0"));
     }
 }

@@ -2,7 +2,7 @@
 .SYNOPSIS
     Automatically checks, downloads, and silently installs Windows dependencies for DualSenseBridge:
       1. usbip-win2 (REQUIRED)    — Official Microsoft-signed Virtual USB Host Controller driver
-      2. HidHide    (RECOMMENDED) — Cloaks raw BT DualSense so Death Stranding 2 sees only 1 wired pad
+      2. HidHide    (RECOMMENDED) — Cloaks raw BT DualSense so games see only 1 wired pad
       3. opus.dll   (OPTIONAL)    — Checks for 64-bit Opus runtime for BT Controller Speaker & 3.5mm Audio
 
 .EXAMPLE
@@ -81,7 +81,7 @@ else          { Write-Host "[MISSING] usbip-win2 (REQUIRED for Virtual Composite
 
 if ($hidhide) { Write-Host "[OK]      HidHide found: $hidhide" -ForegroundColor Green }
 elseif ($SkipHidHide) { Write-Host "[SKIP]    HidHide skipped (-SkipHidHide)" -ForegroundColor DarkGray }
-else          { Write-Host "[MISSING] HidHide (RECOMMENDED so Death Stranding 2 sees only 1 controller)" -ForegroundColor Yellow }
+else          { Write-Host "[MISSING] HidHide (RECOMMENDED so games & Steam see only 1 controller)" -ForegroundColor Yellow }
 
 # Auto-elevate via UAC if we need to install drivers and aren't Administrator yet
 if ((-not $CheckOnly) -and ($needUsbip -or $needHidHide) -and (-not (Test-IsAdmin))) {
@@ -187,8 +187,8 @@ if ($rebootRequired) {
     Write-Host "`n>>> Reboot Windows once to activate the newly installed usbip-win2 / HidHide kernel drivers! <<<" -ForegroundColor Yellow
 }
 
-Write-Host "`n=== Death Stranding 2 Checklist ===" -ForegroundColor Cyan
+Write-Host "`n=== DualSense Bridge Quick Checklist ===" -ForegroundColor Cyan
 Write-Host "  1. Pair your DualSense / DualSense Edge in Windows Bluetooth Settings."
-Write-Host "  2. In Steam -> Death Stranding 2 -> Properties -> Controller -> Disable Steam Input."
-Write-Host "  3. Launch DualSenseBridge.exe (keep Synthetic MAC + HidHide enabled, Lightbar = Game Native)."
-Write-Host "  4. Launch Death Stranding 2 — Adaptive Triggers, 4-ch HD Haptics, Speaker & BB LEDs work over Bluetooth!"
+Write-Host "  2. In Steam -> Game Properties -> Controller -> Disable Steam Input for native DualSense games."
+Write-Host "  3. Launch DualSenseBridge.exe (keep Synthetic MAC + HidHide enabled)."
+Write-Host "  4. Adaptive Triggers, 4-ch HD Haptics, Speaker & Lightbar now work over Bluetooth!"

@@ -27,6 +27,8 @@ pub struct BridgeSettings {
     pub start_with_windows: bool,
     pub minimize_to_tray: bool,
     pub auto_check_updates: bool,
+    pub weak_bt_mode: bool,
+    pub language: String,
     pub usbip_port: u16,
 }
 
@@ -45,7 +47,7 @@ impl Default for BridgeSettings {
             mic_duplex_enabled: false,
             double_frame_0x39: true,
             bt_buffer_length: 36,
-            max_haptic_latency_ms: 60,
+            max_haptic_latency_ms: 48,
             trigger_power_cap: 0,
             lightbar_mode: LightbarMode::GameNative,
             led_brightness: 0,
@@ -53,6 +55,8 @@ impl Default for BridgeSettings {
             start_with_windows: false,
             minimize_to_tray: true,
             auto_check_updates: true,
+            weak_bt_mode: false,
+            language: "en".to_string(),
             usbip_port: 3240,
         }
     }
@@ -109,7 +113,13 @@ impl BridgeSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, self.to_json())
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, self.to_json())?;
+        if fs::rename(&tmp, &path).is_err() {
+            fs::write(&path, self.to_json())?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> String {
@@ -117,6 +127,16 @@ impl BridgeSettings {
             LightbarMode::GameNative => ("game_native", 0u8, 140u8, 255u8),
             LightbarMode::BatteryGradient => ("battery", 0u8, 220u8, 120u8),
             LightbarMode::StaticRgb(r, g, b) => ("static", r, g, b),
+        };
+        let safe_gain = if self.haptics_gain.is_finite() {
+            self.haptics_gain.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        let safe_lang = if self.language.eq_ignore_ascii_case("ru") {
+            "ru"
+        } else {
+            "en"
         };
         format!(
             "{{\n\
@@ -143,6 +163,8 @@ impl BridgeSettings {
   \"start_with_windows\": {},\n\
   \"minimize_to_tray\": {},\n\
   \"auto_check_updates\": {},\n\
+  \"weak_bt_mode\": {},\n\
+  \"language\": \"{}\",\n\
   \"usbip_port\": {}\n\
 }}\n",
             self.bridge_enabled,
@@ -150,7 +172,7 @@ impl BridgeSettings {
             self.synthetic_mac,
             self.hidhide_cloak_bt,
             self.keepalive_enabled,
-            self.haptics_gain,
+            safe_gain,
             self.footstep_boost,
             self.speaker_enabled,
             self.mute_amp_when_silent,
@@ -168,6 +190,8 @@ impl BridgeSettings {
             self.start_with_windows,
             self.minimize_to_tray,
             self.auto_check_updates,
+            self.weak_bt_mode,
+            safe_lang,
             self.usbip_port
         )
     }
@@ -210,6 +234,14 @@ impl BridgeSettings {
                 "start_with_windows" => if let Ok(b) = val.parse() { s.start_with_windows = b; },
                 "minimize_to_tray" => if let Ok(b) = val.parse() { s.minimize_to_tray = b; },
                 "auto_check_updates" => if let Ok(b) = val.parse() { s.auto_check_updates = b; },
+                "weak_bt_mode" => if let Ok(b) = val.parse() { s.weak_bt_mode = b; },
+                "language" => {
+                    s.language = if val.eq_ignore_ascii_case("ru") {
+                        "ru".to_string()
+                    } else {
+                        "en".to_string()
+                    };
+                }
                 "usbip_port" => if let Ok(v) = val.parse::<u16>() { if v >= 1024 { s.usbip_port = v; } },
                 _ => {}
             }
@@ -237,6 +269,8 @@ mod tests {
         s.lightbar_mode = LightbarMode::StaticRgb(0, 180, 255);
         s.idle_power_off_minutes = 15;
         s.start_with_windows = true;
+        s.weak_bt_mode = true;
+        s.language = "ru".to_string();
         let json = s.to_json();
         let parsed = BridgeSettings::from_json(&json);
         assert_eq!(s, parsed);

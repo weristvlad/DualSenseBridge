@@ -1,5 +1,10 @@
-//! Native Windows 11 Dark-Mode Win32 Settings Window & System Tray UI (zero external crates).
-//! Pure driver settings & live bridge status — NO games or showcase bloat.
+//! Native Windows 11 Dark-Mode Win32 Settings, Overview & Hardware Test UI + System Tray.
+//!
+//! 3-Tab DPI-aware architecture (zero external crates):
+//!   - Tab 0 (`Main`): Connection & Virtual USB dashboard, Drivers & Live Latency metrics,
+//!     and Bluetooth Adapter & Link Health Checker with one-click Weak BT optimization.
+//!   - Tab 1 (`Settings`): Clean 2x2 grouped settings + live English/Russian language toggle.
+//!   - Tab 2 (`Test`): Anti-aliased GDI+ DualSense vector canvas + Trigger & Haptics/Audio tests.
 
 use std::sync::Arc;
 
@@ -19,7 +24,7 @@ mod imp {
 
     pub fn run_settings_gui(_mgr: Arc<BridgeManager>, _start_minimized: bool) {
         eprintln!(
-            "DualSenseBridge Win32 Settings GUI is Windows-only. \
+            "DualSenseBridge Win32 GUI is Windows-only. \
              Use `--cli` or `--selftest` on macOS/Linux."
         );
     }
@@ -30,21 +35,27 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::{c_void, OsStr};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     use dualsense_usbip::LightbarMode;
 
-    use crate::bridge::{TestSoundKind, TriggerPreset};
-    use crate::pad_canvas_win32::{create_pad_canvas, update_pad_canvas};
-    use crate::updater::{
-        check_for_updates, download_and_launch_installer, open_url_in_browser, UpdateCheckOutcome,
-        APP_VERSION,
+    use crate::bridge::{BtHealthGrade, TestSoundKind, TriggerPreset};
+    use crate::config::BridgeSettings;
+    use crate::i18n::{bt_diagnosis_tip, bt_grade_badge, strings, trigger_preset_label, Lang};
+    use crate::pad_canvas_win32::{
+        create_pad_canvas, set_pad_canvas_dpi, shutdown_gdiplus, update_pad_canvas,
     };
-    use crate::win_system::set_start_with_windows;
+    use crate::updater::{
+        check_for_updates, download_and_launch_installer, open_url_in_browser, ReleaseInfo,
+        UpdateCheckOutcome, APP_VERSION,
+    };
+    use crate::win_system::{set_start_with_windows, DriverInstallOutcome};
 
     static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -75,11 +86,11 @@ mod imp {
     const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
     const CBS_DROPDOWNLIST: u32 = 0x0003;
     const SS_LEFT: u32 = 0x0000_0000;
+    const SS_RIGHT: u32 = 0x0000_0002;
     const TBS_HORZ: u32 = 0x0000;
     const TBS_AUTOTICKS: u32 = 0x0001;
 
     const WM_NULL: u32 = 0x0000;
-    const WM_CREATE: u32 = 0x0001;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
     const WM_ERASEBKGND: u32 = 0x0014;
@@ -88,70 +99,87 @@ mod imp {
     const WM_COMMAND: u32 = 0x0111;
     const WM_TIMER: u32 = 0x0113;
     const WM_HSCROLL: u32 = 0x0114;
-    const WM_CTLCOLORBTN: u32 = 0x0135;
     const WM_CTLCOLORSTATIC: u32 = 0x0138;
+    const WM_CTLCOLORBTN: u32 = 0x0135;
+    const WM_CTLCOLORLISTBOX: u32 = 0x0134;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
-    const NIN_SELECT: u32 = 0x0400;
+    const WM_DPICHANGED: u32 = 0x02E0;
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_SHOW_EXISTING: u32 = WM_APP + 2;
     const WM_QUIT_FOR_UPDATE: u32 = WM_APP + 3;
-    const MSGFLT_ALLOW: u32 = 1;
+    const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 4;
+    const WM_APP_UPDATE_DL_DONE: u32 = WM_APP + 5;
+    const WM_APP_DRIVER_DONE: u32 = WM_APP + 6;
+    const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 7;
 
+    const NIN_SELECT: u32 = 0x0400;
+    const NIN_KEYSELECT: u32 = 0x0401;
+
+    const BN_CLICKED: u16 = 0;
+    const CBN_SELCHANGE: u16 = 1;
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
-    const BST_CHECKED: usize = 1;
     const BST_UNCHECKED: usize = 0;
-
+    const BST_CHECKED: usize = 1;
     const CB_ADDSTRING: u32 = 0x0143;
+    const CB_RESETCONTENT: u32 = 0x014B;
     const CB_GETCURSEL: u32 = 0x0147;
     const CB_SETCURSEL: u32 = 0x014E;
-    const CBN_SELCHANGE: u16 = 1;
-    const BN_CLICKED: u16 = 0;
-
     const TBM_GETPOS: u32 = 0x0400;
     const TBM_SETPOS: u32 = 0x0405;
-    const TBM_SETRANGEMIN: u32 = 0x0407;
-    const TBM_SETRANGEMAX: u32 = 0x0408;
+    const TBM_SETRANGE: u32 = 0x0406;
     const TBM_SETTICFREQ: u32 = 0x0414;
+    const TB_THUMBPOSITION: u16 = 4;
+    const TB_ENDTRACK: u16 = 8;
 
     const SW_HIDE: i32 = 0;
-    const SW_SHOW: i32 = 5;
+    const SW_SHOWNORMAL: i32 = 1;
     const SW_RESTORE: i32 = 9;
-
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const GWLP_USERDATA: i32 = -21;
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-    const SM_CXSMICON: i32 = 49;
-    const SM_CYSMICON: i32 = 50;
-    const IMAGE_ICON: u32 = 1;
-    const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
-
-    const IDC_ARROW: *const u16 = 32512 as *const u16;
-    const IDI_APPLICATION: *const u16 = 32512 as *const u16;
     const CS_HREDRAW: u32 = 0x0002;
     const CS_VREDRAW: u32 = 0x0001;
-    const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
+    const IDC_ARROW: usize = 32512;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0x0000;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const IDI_APP_ICON: usize = 1;
     const ICC_BAR_CLASSES: u32 = 0x0000_0004;
+    const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
 
-    const NIM_ADD: u32 = 0x0000_0000;
-    const NIM_MODIFY: u32 = 0x0000_0001;
-    const NIM_DELETE: u32 = 0x0000_0002;
-    const NIF_MESSAGE: u32 = 0x0000_0001;
-    const NIF_ICON: u32 = 0x0000_0002;
-    const NIF_TIP: u32 = 0x0000_0004;
-    const NIF_INFO: u32 = 0x0000_0010;
-    const NIF_SHOWTIP: u32 = 0x0000_0080;
-    const NIIF_INFO: u32 = 0x0000_0001;
-
-    const MF_STRING: u32 = 0x0000_0000;
-    const MF_SEPARATOR: u32 = 0x0000_0800;
+    const NIM_ADD: u32 = 0;
+    const NIM_MODIFY: u32 = 1;
+    const NIM_DELETE: u32 = 2;
+    const NIM_SETVERSION: u32 = 4;
+    const NOTIFYICON_VERSION_4: u32 = 4;
+    const NIF_MESSAGE: u32 = 0x01;
+    const NIF_ICON: u32 = 0x02;
+    const NIF_TIP: u32 = 0x04;
+    const NIF_INFO: u32 = 0x10;
+    const NIF_SHOWTIP: u32 = 0x80;
+    const NIIF_INFO: u32 = 0x01;
+    const MSGFLT_ALLOW: u32 = 1;
+    const MF_STRING: u32 = 0x0000;
+    const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
-    const TPM_BOTTOMALIGN: u32 = 0x0020;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_NONOTIFY: u32 = 0x0080;
+
+    const MB_OK: u32 = 0x0000;
+    const MB_YESNO: u32 = 0x0004;
+    const MB_ICONINFORMATION: u32 = 0x0040;
+    const MB_ICONWARNING: u32 = 0x0030;
+    const IDYES: i32 = 6;
 
     const TRANSPARENT: i32 = 1;
+    const PS_SOLID: i32 = 0;
     const FW_NORMAL: i32 = 400;
     const FW_SEMIBOLD: i32 = 600;
     const FW_BOLD: i32 = 700;
@@ -160,74 +188,116 @@ mod imp {
     const DEFAULT_PITCH: u32 = 0;
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
 
     const TIMER_REFRESH_ID: usize = 1;
     const TIMER_CANVAS_ID: usize = 2;
-    const TRAY_UID: u32 = 1001;
+    const TIMER_TRAY_RETRY_ID: usize = 3;
+
+    // Logical client dimensions (96 DPI)
+    const CLIENT_W: i32 = 660;
+    const CLIENT_H: i32 = 568;
 
     // Control IDs
-    const ID_CHK_ENABLE: u16 = 101;
-    const ID_CHK_AUTO_ATTACH: u16 = 102;
-    const ID_CHK_SYNTH_MAC: u16 = 103;
-    const ID_CHK_HIDHIDE: u16 = 104;
-    const ID_CHK_KEEPALIVE: u16 = 105;
-    const ID_CHK_START_WIN: u16 = 106;
-    const ID_CHK_MIN_TRAY: u16 = 107;
-    const ID_CHK_SPEAKER: u16 = 108;
-    const ID_CHK_MUTE_SILENT: u16 = 109;
-    const ID_CHK_MIC_DUPLEX: u16 = 110;
-    const ID_CHK_DOUBLE_0X39: u16 = 111;
-    const ID_CHK_FOOTSTEP_BOOST: u16 = 112;
+    const ID_TAB_MAIN: u16 = 100;
+    const ID_TAB_SETTINGS: u16 = 101;
+    const ID_TAB_TEST: u16 = 102;
 
-    const ID_CMB_IDLE: u16 = 201;
-    const ID_CMB_TRIGGER_CAP: u16 = 202;
-    const ID_CMB_LIGHTBAR: u16 = 203;
-    const ID_CMB_LED_BRIGHT: u16 = 204;
-    const ID_CMB_BT_BUF: u16 = 205;
-    const ID_CMB_MAX_LAT: u16 = 206;
+    // Main tab buttons
+    const ID_BTN_CLOAK: u16 = 120;
+    const ID_BTN_UNCLOAK: u16 = 121;
+    const ID_BTN_INSTALL_DEPS: u16 = 122;
+    const ID_BTN_OPTIMIZE_BT: u16 = 123;
+    const ID_BTN_RECHECK_BT: u16 = 124;
+    const ID_BTN_POWER_OFF: u16 = 125;
+    const ID_BTN_CHECK_UPDATE: u16 = 126;
+    const ID_BTN_REATTACH: u16 = 127;
+    const ID_BTN_TRAY: u16 = 128;
+    const ID_BTN_QUIT: u16 = 129;
 
-    const ID_SLD_HAPTICS: u16 = 301;
+    // Settings tab controls
+    const ID_CMB_LANG: u16 = 200;
+    const ID_CHK_ENABLED: u16 = 201;
+    const ID_CHK_AUTO_ATTACH: u16 = 202;
+    const ID_CHK_SYNTH_MAC: u16 = 203;
+    const ID_CHK_HIDHIDE: u16 = 204;
+    const ID_CHK_KEEPALIVE: u16 = 205;
+    const ID_CHK_STARTUP: u16 = 206;
+    const ID_CHK_MIN_TRAY: u16 = 207;
+    const ID_CHK_AUTO_UPDATES: u16 = 208;
+    const ID_CMB_IDLE_OFF: u16 = 209;
+    const ID_CMB_TRIG_CAP: u16 = 210;
+    const ID_CMB_LIGHTBAR: u16 = 211;
+    const ID_CMB_LED_BRIGHT: u16 = 212;
+    const ID_CHK_SPEAKER: u16 = 213;
+    const ID_CHK_MUTE_SILENT: u16 = 214;
+    const ID_CHK_MIC_DUPLEX: u16 = 215;
+    const ID_CHK_DOUBLE_0X39: u16 = 216;
+    const ID_CHK_FOOTSTEP_BOOST: u16 = 217;
+    const ID_SLD_HAPTICS: u16 = 218;
+    const ID_CHK_WEAK_BT: u16 = 219;
+    const ID_CMB_BT_BUF: u16 = 220;
+    const ID_CMB_MAX_LAT: u16 = 221;
+    const ID_BTN_RESET: u16 = 222;
+    const ID_BTN_LOW_LAT: u16 = 223;
 
-    const ID_BTN_REATTACH: u16 = 401;
-    const ID_BTN_CLOAK: u16 = 402;
-    const ID_BTN_UNCLOAK: u16 = 403;
-    const ID_BTN_POWEROFF: u16 = 404;
-    const ID_BTN_QUIT: u16 = 405;
-    const ID_BTN_INSTALL_DEPS: u16 = 406;
-    const ID_BTN_CHECK_UPDATE: u16 = 407;
+    // Test tab controls
+    const ID_TEST_CMB_L2: u16 = 301;
+    const ID_TEST_CMB_R2: u16 = 302;
+    const ID_TEST_BTN_APPLY_TRIG: u16 = 303;
+    const ID_TEST_BTN_CLEAR_TRIG: u16 = 304;
+    const ID_TEST_BTN_CHIME: u16 = 305;
+    const ID_TEST_BTN_HAPTICS: u16 = 306;
+    const ID_TEST_BTN_FOOTSTEPS: u16 = 307;
+    const ID_TEST_BTN_RUMBLE: u16 = 308;
 
-    const ID_TRAY_OPEN: u16 = 501;
-    const ID_TRAY_REATTACH: u16 = 502;
-    const ID_TRAY_POWEROFF: u16 = 503;
-    const ID_TRAY_QUIT: u16 = 504;
-    const ID_TRAY_INSTALL_DEPS: u16 = 505;
-    const ID_TRAY_CHECK_UPDATE: u16 = 506;
+    // Tray menu IDs
+    const ID_TRAY_SHOW: u32 = 401;
+    const ID_TRAY_UPDATE: u32 = 402;
+    const ID_TRAY_REATTACH: u32 = 403;
+    const ID_TRAY_POWER_OFF: u32 = 404;
+    const ID_TRAY_QUIT: u32 = 405;
 
-    const ID_TAB_SETTINGS: u16 = 601;
-    const ID_TAB_TEST: u16 = 602;
+    // Dark-mode palette (COLORREF = 0x00BBGGRR)
+    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
 
-    const ID_TEST_CMB_L2: u16 = 701;
-    const ID_TEST_CMB_R2: u16 = 702;
-    const ID_TEST_BTN_APPLY_TRIG: u16 = 703;
-    const ID_TEST_BTN_RESET_TRIG: u16 = 704;
-    const ID_TEST_BTN_SPEAKER: u16 = 705;
-    const ID_TEST_BTN_HAPTICS: u16 = 706;
-    const ID_TEST_BTN_FOOTSTEP: u16 = 707;
-    const ID_TEST_BTN_RUMBLE: u16 = 708;
+    const RGB_BG: u32 = rgb(24, 27, 33);
+    const RGB_CARD: u32 = rgb(33, 37, 45);
+    const RGB_CARD_BORDER: u32 = rgb(52, 59, 72);
+    const RGB_CTRL_BG: u32 = rgb(43, 48, 59);
+    const RGB_TEXT: u32 = rgb(235, 240, 248);
+    const RGB_MUTED: u32 = rgb(148, 162, 184);
+    const RGB_ACCENT: u32 = rgb(64, 158, 255);
+    const RGB_OK: u32 = rgb(72, 214, 138);
+    const RGB_WARN: u32 = rgb(255, 178, 56);
+    const RGB_ERR: u32 = rgb(255, 102, 102);
 
-    const MB_OK: u32 = 0x0000_0000;
-    const MB_YESNO: u32 = 0x0000_0004;
-    const MB_ICONQUESTION: u32 = 0x0000_0020;
-    const MB_ICONWARNING: u32 = 0x0000_0030;
-    const MB_ICONINFORMATION: u32 = 0x0000_0040;
-    const IDYES: i32 = 6;
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
-    const RGB_BG: u32 = 0x001B_1614; // RGB(20, 22, 27)
-    const RGB_CARD: u32 = 0x0028_211D; // RGB(29, 33, 40)
-    const RGB_TEXT: u32 = 0x00F5_F2EE; // RGB(238, 242, 245)
-    const RGB_MUTED: u32 = 0x00B8_A696; // RGB(150, 166, 184)
-    const RGB_ACCENT: u32 = 0x00FF_A245; // RGB(69, 162, 255)
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+        time: u32,
+        pt: Point,
+    }
 
     #[repr(C)]
     struct WndClassExW {
@@ -243,31 +313,6 @@ mod imp {
         lpsz_menu_name: *const u16,
         lpsz_class_name: *const u16,
         h_icon_sm: Hicon,
-    }
-
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        hwnd: Hwnd,
-        message: u32,
-        w_param: Wparam,
-        l_param: Lparam,
-        time: u32,
-        pt: Point,
-        l_private: u32,
     }
 
     #[repr(C)]
@@ -288,7 +333,7 @@ mod imp {
         dw_state: u32,
         dw_state_mask: u32,
         sz_info: [u16; 256],
-        u_version: u32,
+        u_timeout_or_version: u32,
         sz_info_title: [u16; 64],
         dw_info_flags: u32,
         guid_item: [u8; 16],
@@ -297,12 +342,21 @@ mod imp {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
+        fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn GetProcAddress(hmod: Hinstance, name: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn RegisterWindowMessageW(lpString: *const u16) -> u32;
+        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> Hwnd;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: Hwnd,
+            message: u32,
+            action: u32,
+            pChangeFilterStruct: *mut c_void,
+        ) -> i32;
         fn CreateWindowExW(
             dwExStyle: u32,
             lpClassName: *const u16,
@@ -317,76 +371,67 @@ mod imp {
             hInstance: Hinstance,
             lpParam: *mut c_void,
         ) -> Hwnd;
+        fn AdjustWindowRectEx(lpRect: *mut Rect, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn GetMessageW(lpMsg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn IsDialogMessageW(hDlg: Hwnd, lpMsg: *const Msg) -> i32;
         fn TranslateMessage(lpMsg: *const Msg) -> i32;
         fn DispatchMessageW(lpMsg: *const Msg) -> Lresult;
-        fn PostQuitMessage(nExitCode: i32);
-        fn DestroyWindow(hwnd: Hwnd) -> i32;
-        fn ShowWindow(hwnd: Hwnd, nCmdShow: i32) -> i32;
+        fn PostQuitMessage(code: i32);
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn UpdateWindow(hwnd: Hwnd) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn GetSystemMetrics(nIndex: i32) -> i32;
-        fn LoadCursorW(hInst: Hinstance, name: *const u16) -> Hcursor;
-        fn LoadIconW(hInst: Hinstance, name: *const u16) -> Hicon;
+        fn DestroyWindow(hwnd: Hwnd) -> i32;
+        fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+        fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetWindowLongPtrW(hwnd: Hwnd, idx: i32, new_val: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: Hwnd, idx: i32) -> isize;
+        fn SetTimer(hwnd: Hwnd, id: usize, elapse_ms: u32, cb: *const c_void) -> usize;
+        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
+        fn LoadCursorW(hinst: Hinstance, name: *const u16) -> Hcursor;
         fn LoadImageW(
-            hInst: Hinstance,
+            hinst: Hinstance,
             name: *const u16,
             r#type: u32,
             cx: i32,
             cy: i32,
             fuLoad: u32,
         ) -> Hicon;
-        fn DestroyIcon(hIcon: Hicon) -> i32;
-        fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> Hwnd;
-        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
-        fn RegisterWindowMessageW(lpString: *const u16) -> u32;
-        fn ChangeWindowMessageFilterEx(
-            hwnd: Hwnd,
-            message: u32,
-            action: u32,
-            pChangeFilterStruct: *mut c_void,
-        ) -> i32;
-        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
-        fn SetWindowTextW(hwnd: Hwnd, lpString: *const u16) -> i32;
-        fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, func: *const c_void) -> usize;
-        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
-        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-        fn FillRect(hdc: Hdc, lprc: *const Rect, hbr: Hbrush) -> i32;
-        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn DestroyIcon(hicon: Hicon) -> i32;
+        fn GetSystemMetrics(nIndex: i32) -> i32;
         fn CreatePopupMenu() -> Hmenu;
-        fn AppendMenuW(hMenu: Hmenu, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
+        fn AppendMenuW(hMenu: Hmenu, flags: u32, id: usize, text: *const u16) -> i32;
         fn TrackPopupMenu(
             hMenu: Hmenu,
-            uFlags: u32,
+            flags: u32,
             x: i32,
             y: i32,
-            nReserved: i32,
+            reserved: i32,
             hwnd: Hwnd,
-            prcRect: *const Rect,
+            rect: *const Rect,
         ) -> i32;
         fn DestroyMenu(hMenu: Hmenu) -> i32;
-        fn SetWindowLongPtrW(hwnd: Hwnd, nIndex: i32, dwNewLong: isize) -> isize;
-        fn GetWindowLongPtrW(hwnd: Hwnd, nIndex: i32) -> isize;
-        fn GetDlgItem(hwnd: Hwnd, nIDDlgItem: i32) -> Hwnd;
-        fn GetDlgCtrlID(hwnd: Hwnd) -> i32;
-        fn MessageBoxW(
-            hwnd: Hwnd,
-            lpText: *const u16,
-            lpCaption: *const u16,
-            uType: u32,
-        ) -> i32;
-        fn EnableWindow(hwnd: Hwnd, bEnable: i32) -> i32;
-        fn InvalidateRect(hwnd: Hwnd, lpRect: *const Rect, bErase: i32) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn FillRect(hdc: Hdc, rect: *const Rect, hbr: Hbrush) -> i32;
     }
 
     #[link(name = "gdi32")]
     extern "system" {
-        fn CreateSolidBrush(color: u32) -> Hbrush;
-        fn DeleteObject(ho: Hgdiobj) -> i32;
-        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
-        fn SetBkColor(hdc: Hdc, color: u32) -> u32;
-        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
         fn CreateFontW(
             cHeight: i32,
             cWidth: i32,
@@ -403,6 +448,29 @@ mod imp {
             iPitchAndFamily: u32,
             pszFaceName: *const u16,
         ) -> Hfont;
+        fn CreateSolidBrush(color: u32) -> Hbrush;
+        fn CreatePen(style: i32, width: i32, color: u32) -> Hgdiobj;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(h: Hgdiobj) -> i32;
+        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+        fn SetBkColor(hdc: Hdc, color: u32) -> u32;
+        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+        fn RoundRect(
+            hdc: Hdc,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn MoveToEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
+        fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NotifyIconDataW) -> i32;
     }
 
     #[link(name = "comctl32")]
@@ -410,1131 +478,1981 @@ mod imp {
         fn InitCommonControlsEx(picce: *const InitCommonControlsEx) -> i32;
     }
 
-    #[link(name = "shell32")]
-    extern "system" {
-        fn Shell_NotifyIconW(dwMessage: u32, lpData: *mut NotifyIconDataW) -> i32;
-    }
-
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
             hwnd: Hwnd,
-            dwAttribute: u32,
-            pvAttribute: *const c_void,
-            cbAttribute: u32,
+            attr: u32,
+            pvAttr: *const c_void,
+            cbAttr: u32,
         ) -> i32;
     }
 
     #[link(name = "uxtheme")]
     extern "system" {
-        fn SetWindowTheme(hwnd: Hwnd, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
+        fn SetWindowTheme(hwnd: Hwnd, subApp: *const u16, subIdList: *const u16) -> i32;
     }
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    fn copy_wide_fixed(s: &str, dst: &mut [u16]) {
+        dst.fill(0);
+        if dst.is_empty() {
+            return;
+        }
+        let max_chars = dst.len() - 1;
+        for (i, ch) in OsStr::new(s).encode_wide().take(max_chars).enumerate() {
+            dst[i] = ch;
+        }
+    }
+
+    #[inline]
+    fn scale_px(v: i32, dpi: u32) -> i32 {
+        ((v as i64 * dpi as i64) + 48) as i32 / 96
+    }
+
+    unsafe fn query_dpi_for_window(hwnd: Hwnd) -> u32 {
+        let u32_mod = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !u32_mod.is_null() {
+            let p = GetProcAddress(u32_mod, b"GetDpiForWindow\0".as_ptr());
+            if !p.is_null() {
+                let f: unsafe extern "system" fn(Hwnd) -> u32 = std::mem::transmute(p);
+                let d = f(hwnd);
+                if d >= 72 {
+                    return d;
+                }
+            }
+        }
+        96
+    }
+
+    unsafe fn calc_outer_window_size(style: u32, dpi: u32) -> (i32, i32) {
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: scale_px(CLIENT_W, dpi),
+            bottom: scale_px(CLIENT_H, dpi),
+        };
+        let u32_mod = GetModuleHandleW(wide("user32.dll").as_ptr());
+        let mut adjusted = false;
+        if !u32_mod.is_null() {
+            let p = GetProcAddress(u32_mod, b"AdjustWindowRectExForDpi\0".as_ptr());
+            if !p.is_null() {
+                let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+                    std::mem::transmute(p);
+                if f(&mut rc, style, 0, 0, dpi) != 0 {
+                    adjusted = true;
+                }
+            }
+        }
+        if !adjusted {
+            AdjustWindowRectEx(&mut rc, style, 0, 0);
+        }
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    #[derive(Clone, Copy)]
+    enum FontKind {
+        Title,
+        Section,
+        Ui,
+        Bold,
+        Small,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LayoutItem {
+        hwnd: Hwnd,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        font: FontKind,
+    }
+
+    struct AsyncInbox {
+        update_check: Option<(bool, Result<UpdateCheckOutcome, String>)>,
+        update_dl: Option<Result<String, String>>,
+        update_progress: Option<String>,
+        driver_res: Option<Result<DriverInstallOutcome, String>>,
+    }
+
     struct UiState {
         mgr: Arc<BridgeManager>,
-        h_inst: Hinstance,
-        bg_brush: Hbrush,
-        card_brush: Hbrush,
-        accent_brush: Hbrush,
+        alive: Arc<AtomicBool>,
+        inbox: Arc<Mutex<AsyncInbox>>,
+        dpi: u32,
+        lang: Lang,
+        active_tab: u8,
+        // Fonts
         font_title: Hfont,
         font_section: Hfont,
-        font_body: Hfont,
+        font_ui: Hfont,
+        font_bold: Hfont,
         font_small: Hfont,
-        lbl_ctrl: Hwnd,
-        lbl_usb: Hwnd,
-        lbl_stats: Hwnd,
-        lbl_deps: Hwnd,
-        lbl_status: Hwnd,
-        lbl_gain: Hwnd,
-        sld_haptics: Hwnd,
-        btn_install_deps: Hwnd,
-        pad_canvas: Hwnd,
-        active_tab: usize,
-        settings_ctrls: Vec<Hwnd>,
-        test_ctrls: Vec<Hwnd>,
-        card_labels: Vec<Hwnd>,
-        accent_labels: Vec<Hwnd>,
-        muted_labels: Vec<Hwnd>,
-        tray_icon: Hicon,
-        tray_icon_owned: bool,
+        // Brushes
+        br_bg: Hbrush,
+        br_card: Hbrush,
+        br_ctrl: Hbrush,
+        // Icons
+        icon_big: Hicon,
+        icon_small: Hicon,
+        // Tray
         tray_added: bool,
         tray_balloon_shown: bool,
-        wm_taskbar_created: u32,
-        updating: bool,
+        taskbar_created_msg: u32,
+        // Diff caches to avoid 500ms SetWindowTextW flicker
+        text_cache: HashMap<usize, String>,
+        enable_cache: HashMap<usize, bool>,
+        // Color role tags for WM_CTLCOLORSTATIC
+        section_labels: Vec<Hwnd>,
+        muted_labels: Vec<Hwnd>,
+        card_static_ctrls: Vec<Hwnd>,
+        card_bg_ctrls: Vec<Hwnd>,
+        layout_items: Vec<LayoutItem>,
+
+        // Shared chrome
+        lbl_app_title: Hwnd,
+        btn_tab_main: Hwnd,
+        btn_tab_settings: Hwnd,
+        btn_tab_test: Hwnd,
+        lbl_footer_status: Hwnd,
+        btn_quit: Hwnd,
+
+        // Tab containers
+        main_ctrls: Vec<Hwnd>,
+        settings_ctrls: Vec<Hwnd>,
+        test_ctrls: Vec<Hwnd>,
+
+        // Tab 0 (Main)
+        hdr_conn: Hwnd,
+        lbl_conn_badge: Hwnd,
+        lbl_pad_model: Hwnd,
+        lbl_audio_jack: Hwnd,
+        lbl_vusb_state: Hwnd,
+        lbl_stream_state: Hwnd,
+        lbl_hidhide_state: Hwnd,
+        btn_cloak: Hwnd,
+        btn_uncloak: Hwnd,
+
+        hdr_drivers: Hwnd,
+        btn_install_deps: Hwnd,
+        lbl_drivers_row: Hwnd,
+        lbl_opus_row: Hwnd,
+        lbl_steam_tip: Hwnd,
+
+        hdr_metrics: Hwnd,
+        lbl_poll_row: Hwnd,
+        lbl_tx_row: Hwnd,
+        lbl_pkts_row: Hwnd,
+
+        hdr_bt: Hwnd,
+        lbl_bt_grade: Hwnd,
+        lbl_bt_adapter: Hwnd,
+        lbl_bt_stats: Hwnd,
+        lbl_bt_advice: Hwnd,
+        btn_optimize_bt: Hwnd,
+        btn_recheck_bt: Hwnd,
+        btn_power_off: Hwnd,
+
+        btn_check_update: Hwnd,
+        btn_reattach: Hwnd,
+        btn_tray: Hwnd,
+
+        // Live color states on Main tab
+        conn_badge_color: u32,
+        hidhide_color: u32,
+        bt_grade_color: u32,
+        bt_advice_color: u32,
+
+        // Tab 1 (Settings — 4 grouped cards)
+        hdr_grp_system: Hwnd,
+        lbl_lang: Hwnd,
+        cmb_lang: Hwnd,
+        chk_enabled: Hwnd,
+        chk_auto_attach: Hwnd,
+        chk_synth_mac: Hwnd,
+        chk_hidhide: Hwnd,
+        chk_keepalive: Hwnd,
+        chk_startup: Hwnd,
+        chk_min_tray: Hwnd,
+        chk_auto_updates: Hwnd,
+
+        hdr_grp_triggers: Hwnd,
+        lbl_idle_off: Hwnd,
+        cmb_idle_off: Hwnd,
+        lbl_trig_cap: Hwnd,
+        cmb_trig_cap: Hwnd,
+        lbl_lightbar: Hwnd,
+        cmb_lightbar: Hwnd,
+        lbl_led_bright: Hwnd,
+        cmb_led_bright: Hwnd,
+
+        hdr_grp_audio: Hwnd,
+        chk_speaker: Hwnd,
+        chk_mute_silent: Hwnd,
+        chk_mic_duplex: Hwnd,
+        chk_double_0x39: Hwnd,
+        chk_footstep_boost: Hwnd,
+        lbl_gain: Hwnd,
+        sld_haptics: Hwnd,
+        lbl_quad_tip: Hwnd,
+
+        hdr_grp_latency: Hwnd,
+        chk_weak_bt: Hwnd,
+        lbl_bt_buf: Hwnd,
+        cmb_bt_buf: Hwnd,
+        lbl_max_lat: Hwnd,
+        cmb_max_lat: Hwnd,
+        btn_reset: Hwnd,
+        btn_low_lat: Hwnd,
+
+        // Tab 2 (Test)
+        pad_canvas: Hwnd,
+        hdr_test_trig: Hwnd,
+        lbl_test_l2: Hwnd,
+        cmb_test_l2: Hwnd,
+        lbl_test_r2: Hwnd,
+        cmb_test_r2: Hwnd,
+        btn_test_apply_trig: Hwnd,
+        btn_test_clear_trig: Hwnd,
+        hdr_test_sound: Hwnd,
+        btn_test_chime: Hwnd,
+        btn_test_haptics: Hwnd,
+        btn_test_footsteps: Hwnd,
+        btn_test_rumble: Hwnd,
+        lbl_test_opus_tip: Hwnd,
     }
 
     impl UiState {
-        fn new(mgr: Arc<BridgeManager>, h_inst: Hinstance) -> Self {
-            unsafe {
-                let face = wide("Segoe UI");
-                let bg_brush = CreateSolidBrush(RGB_BG);
-                let card_brush = CreateSolidBrush(RGB_CARD);
-                let accent_brush = CreateSolidBrush(RGB_ACCENT);
-                let font_title = CreateFontW(
-                    -18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
-                );
-                let font_section = CreateFontW(
-                    -14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
-                );
-                let font_body = CreateFontW(
-                    -13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
-                );
-                let font_small = CreateFontW(
-                    -12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH, face.as_ptr(),
-                );
-                Self {
-                    mgr,
-                    h_inst,
-                    bg_brush,
-                    card_brush,
-                    accent_brush,
-                    font_title,
-                    font_section,
-                    font_body,
-                    font_small,
-                    lbl_ctrl: null_mut(),
-                    lbl_usb: null_mut(),
-                    lbl_stats: null_mut(),
-                    lbl_deps: null_mut(),
-                    lbl_status: null_mut(),
-                    lbl_gain: null_mut(),
-                    sld_haptics: null_mut(),
-                    btn_install_deps: null_mut(),
-                    pad_canvas: null_mut(),
-                    active_tab: 0,
-                    settings_ctrls: Vec::new(),
-                    test_ctrls: Vec::new(),
-                    card_labels: Vec::new(),
-                    accent_labels: Vec::new(),
-                    muted_labels: Vec::new(),
-                    tray_icon: null_mut(),
-                    tray_icon_owned: false,
-                    tray_added: false,
-                    tray_balloon_shown: false,
-                    wm_taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
-                    updating: false,
+        unsafe fn create_fonts(dpi: u32) -> (Hfont, Hfont, Hfont, Hfont, Hfont) {
+            let face = wide("Segoe UI");
+            let mk = |pt: i32, weight: i32| {
+                CreateFontW(
+                    -scale_px(pt, dpi),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH,
+                    face.as_ptr(),
+                )
+            };
+            (
+                mk(16, FW_BOLD),
+                mk(11, FW_BOLD),
+                mk(13, FW_NORMAL),
+                mk(13, FW_SEMIBOLD),
+                mk(11, FW_NORMAL),
+            )
+        }
+
+        unsafe fn new(mgr: Arc<BridgeManager>, h_inst: Hinstance, dpi: u32) -> Self {
+            let lang = Lang::from_code(&mgr.settings().language);
+            let (font_title, font_section, font_ui, font_bold, font_small) = Self::create_fonts(dpi);
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let big_cx = GetSystemMetrics(SM_CXICON).max(32);
+            let big_cy = GetSystemMetrics(SM_CYICON).max(32);
+            let icon_big = LoadImageW(
+                h_inst,
+                IDI_APP_ICON as *const u16,
+                IMAGE_ICON,
+                big_cx,
+                big_cy,
+                LR_DEFAULTCOLOR,
+            );
+            let icon_small = LoadImageW(
+                h_inst,
+                IDI_APP_ICON as *const u16,
+                IMAGE_ICON,
+                sm_cx,
+                sm_cy,
+                LR_DEFAULTCOLOR,
+            );
+
+            Self {
+                mgr,
+                alive: Arc::new(AtomicBool::new(true)),
+                inbox: Arc::new(Mutex::new(AsyncInbox {
+                    update_check: None,
+                    update_dl: None,
+                    update_progress: None,
+                    driver_res: None,
+                })),
+                dpi,
+                lang,
+                active_tab: 0,
+                font_title,
+                font_section,
+                font_ui,
+                font_bold,
+                font_small,
+                br_bg: CreateSolidBrush(RGB_BG),
+                br_card: CreateSolidBrush(RGB_CARD),
+                br_ctrl: CreateSolidBrush(RGB_CTRL_BG),
+                icon_big,
+                icon_small,
+                tray_added: false,
+                tray_balloon_shown: false,
+                taskbar_created_msg: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                text_cache: HashMap::new(),
+                enable_cache: HashMap::new(),
+                section_labels: Vec::new(),
+                muted_labels: Vec::new(),
+                card_static_ctrls: Vec::new(),
+                card_bg_ctrls: Vec::new(),
+                layout_items: Vec::new(),
+                lbl_app_title: null_mut(),
+                btn_tab_main: null_mut(),
+                btn_tab_settings: null_mut(),
+                btn_tab_test: null_mut(),
+                lbl_footer_status: null_mut(),
+                btn_quit: null_mut(),
+                main_ctrls: Vec::new(),
+                settings_ctrls: Vec::new(),
+                test_ctrls: Vec::new(),
+                hdr_conn: null_mut(),
+                lbl_conn_badge: null_mut(),
+                lbl_pad_model: null_mut(),
+                lbl_audio_jack: null_mut(),
+                lbl_vusb_state: null_mut(),
+                lbl_stream_state: null_mut(),
+                lbl_hidhide_state: null_mut(),
+                btn_cloak: null_mut(),
+                btn_uncloak: null_mut(),
+                hdr_drivers: null_mut(),
+                btn_install_deps: null_mut(),
+                lbl_drivers_row: null_mut(),
+                lbl_opus_row: null_mut(),
+                lbl_steam_tip: null_mut(),
+                hdr_metrics: null_mut(),
+                lbl_poll_row: null_mut(),
+                lbl_tx_row: null_mut(),
+                lbl_pkts_row: null_mut(),
+                hdr_bt: null_mut(),
+                lbl_bt_grade: null_mut(),
+                lbl_bt_adapter: null_mut(),
+                lbl_bt_stats: null_mut(),
+                lbl_bt_advice: null_mut(),
+                btn_optimize_bt: null_mut(),
+                btn_recheck_bt: null_mut(),
+                btn_power_off: null_mut(),
+                btn_check_update: null_mut(),
+                btn_reattach: null_mut(),
+                btn_tray: null_mut(),
+                conn_badge_color: RGB_MUTED,
+                hidhide_color: RGB_MUTED,
+                bt_grade_color: RGB_OK,
+                bt_advice_color: RGB_MUTED,
+                hdr_grp_system: null_mut(),
+                lbl_lang: null_mut(),
+                cmb_lang: null_mut(),
+                chk_enabled: null_mut(),
+                chk_auto_attach: null_mut(),
+                chk_synth_mac: null_mut(),
+                chk_hidhide: null_mut(),
+                chk_keepalive: null_mut(),
+                chk_startup: null_mut(),
+                chk_min_tray: null_mut(),
+                chk_auto_updates: null_mut(),
+                hdr_grp_triggers: null_mut(),
+                lbl_idle_off: null_mut(),
+                cmb_idle_off: null_mut(),
+                lbl_trig_cap: null_mut(),
+                cmb_trig_cap: null_mut(),
+                lbl_lightbar: null_mut(),
+                cmb_lightbar: null_mut(),
+                lbl_led_bright: null_mut(),
+                cmb_led_bright: null_mut(),
+                hdr_grp_audio: null_mut(),
+                chk_speaker: null_mut(),
+                chk_mute_silent: null_mut(),
+                chk_mic_duplex: null_mut(),
+                chk_double_0x39: null_mut(),
+                chk_footstep_boost: null_mut(),
+                lbl_gain: null_mut(),
+                sld_haptics: null_mut(),
+                lbl_quad_tip: null_mut(),
+                hdr_grp_latency: null_mut(),
+                chk_weak_bt: null_mut(),
+                lbl_bt_buf: null_mut(),
+                cmb_bt_buf: null_mut(),
+                lbl_max_lat: null_mut(),
+                cmb_max_lat: null_mut(),
+                btn_reset: null_mut(),
+                btn_low_lat: null_mut(),
+                pad_canvas: null_mut(),
+                hdr_test_trig: null_mut(),
+                lbl_test_l2: null_mut(),
+                cmb_test_l2: null_mut(),
+                lbl_test_r2: null_mut(),
+                cmb_test_r2: null_mut(),
+                btn_test_apply_trig: null_mut(),
+                btn_test_clear_trig: null_mut(),
+                hdr_test_sound: null_mut(),
+                btn_test_chime: null_mut(),
+                btn_test_haptics: null_mut(),
+                btn_test_footsteps: null_mut(),
+                btn_test_rumble: null_mut(),
+                lbl_test_opus_tip: null_mut(),
+            }
+        }
+
+        fn font_for(&self, k: FontKind) -> Hfont {
+            match k {
+                FontKind::Title => self.font_title,
+                FontKind::Section => self.font_section,
+                FontKind::Ui => self.font_ui,
+                FontKind::Bold => self.font_bold,
+                FontKind::Small => self.font_small,
+            }
+        }
+
+        unsafe fn set_text(&mut self, hwnd: Hwnd, text: &str) {
+            if hwnd.is_null() {
+                return;
+            }
+            let key = hwnd as usize;
+            if self.text_cache.get(&key).map(|s| s.as_str()) == Some(text) {
+                return;
+            }
+            SetWindowTextW(hwnd, wide(text).as_ptr());
+            self.text_cache.insert(key, text.to_string());
+        }
+
+        unsafe fn set_enabled(&mut self, hwnd: Hwnd, en: bool) {
+            if hwnd.is_null() {
+                return;
+            }
+            let key = hwnd as usize;
+            if self.enable_cache.get(&key) == Some(&en) {
+                return;
+            }
+            EnableWindow(hwnd, if en { 1 } else { 0 });
+            self.enable_cache.insert(key, en);
+        }
+
+        unsafe fn set_dpi(&mut self, new_dpi: u32) {
+            if new_dpi < 72 || self.dpi == new_dpi {
+                return;
+            }
+            self.dpi = new_dpi;
+            DeleteObject(self.font_title);
+            DeleteObject(self.font_section);
+            DeleteObject(self.font_ui);
+            DeleteObject(self.font_bold);
+            DeleteObject(self.font_small);
+            let (ft, fs, fu, fb, fsm) = Self::create_fonts(new_dpi);
+            self.font_title = ft;
+            self.font_section = fs;
+            self.font_ui = fu;
+            self.font_bold = fb;
+            self.font_small = fsm;
+
+            for item in &self.layout_items {
+                if !item.hwnd.is_null() {
+                    SetWindowPos(
+                        item.hwnd,
+                        null_mut(),
+                        scale_px(item.x, new_dpi),
+                        scale_px(item.y, new_dpi),
+                        scale_px(item.w, new_dpi),
+                        scale_px(item.h, new_dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SendMessageW(item.hwnd, WM_SETFONT, self.font_for(item.font) as usize, 1);
                 }
             }
+            set_pad_canvas_dpi(self.pad_canvas, new_dpi);
         }
     }
 
     impl Drop for UiState {
         fn drop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
             unsafe {
-                if self.tray_icon_owned && !self.tray_icon.is_null() {
-                    DestroyIcon(self.tray_icon);
-                }
-                DeleteObject(self.bg_brush);
-                DeleteObject(self.card_brush);
-                DeleteObject(self.accent_brush);
                 DeleteObject(self.font_title);
                 DeleteObject(self.font_section);
-                DeleteObject(self.font_body);
+                DeleteObject(self.font_ui);
+                DeleteObject(self.font_bold);
                 DeleteObject(self.font_small);
+                DeleteObject(self.br_bg);
+                DeleteObject(self.br_card);
+                DeleteObject(self.br_ctrl);
+                if !self.icon_big.is_null() {
+                    DestroyIcon(self.icon_big);
+                }
+                if !self.icon_small.is_null() {
+                    DestroyIcon(self.icon_small);
+                }
             }
         }
     }
 
-    unsafe fn make_label(
+    unsafe fn apply_dark_theme(hwnd: Hwnd, theme: &str) {
+        let t = wide(theme);
+        let _ = SetWindowTheme(hwnd, t.as_ptr(), null());
+    }
+
+    unsafe fn create_ctrl(
+        st: &mut UiState,
         parent: Hwnd,
         h_inst: Hinstance,
+        class: &str,
         text: &str,
+        style: u32,
         x: i32,
         y: i32,
         w: i32,
         h: i32,
-        font: Hfont,
-    ) -> Hwnd {
-        let cls = wide("STATIC");
-        let txt = wide(text);
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            null_mut(),
-            h_inst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        hwnd
-    }
-
-    unsafe fn make_checkbox(
-        parent: Hwnd,
-        h_inst: Hinstance,
         id: u16,
-        text: &str,
-        x: i32,
-        y: i32,
-        w: i32,
-        font: Hfont,
-        checked: bool,
+        font_kind: FontKind,
     ) -> Hwnd {
-        let cls = wide("BUTTON");
-        let txt = wide(text);
         let hwnd = CreateWindowExW(
             0,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            x,
-            y,
-            w,
-            22,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            scale_px(x, st.dpi),
+            scale_px(y, st.dpi),
+            scale_px(w, st.dpi),
+            scale_px(h, st.dpi),
             parent,
             id as usize as Hmenu,
             h_inst,
             null_mut(),
         );
-        let empty = wide("");
-        SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        SendMessageW(
-            hwnd,
-            BM_SETCHECK,
-            if checked { BST_CHECKED } else { BST_UNCHECKED },
-            0,
-        );
-        hwnd
-    }
-
-    unsafe fn make_combo(
-        parent: Hwnd,
-        h_inst: Hinstance,
-        id: u16,
-        x: i32,
-        y: i32,
-        w: i32,
-        font: Hfont,
-        items: &[&str],
-        selected: usize,
-    ) -> Hwnd {
-        let cls = wide("COMBOBOX");
-        let empty = wide("");
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            empty.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-            x,
-            y,
-            w,
-            180,
-            parent,
-            id as usize as Hmenu,
-            h_inst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        for item in items {
-            let w_item = wide(item);
-            SendMessageW(hwnd, CB_ADDSTRING, 0, w_item.as_ptr() as Lparam);
+        if !hwnd.is_null() {
+            SendMessageW(hwnd, WM_SETFONT, st.font_for(font_kind) as usize, 1);
+            st.layout_items.push(LayoutItem {
+                hwnd,
+                x,
+                y,
+                w,
+                h,
+                font: font_kind,
+            });
+            st.text_cache.insert(hwnd as usize, text.to_string());
         }
-        SendMessageW(hwnd, CB_SETCURSEL, selected, 0);
         hwnd
     }
 
-    unsafe fn make_button(
-        parent: Hwnd,
-        h_inst: Hinstance,
-        id: u16,
-        text: &str,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        font: Hfont,
-    ) -> Hwnd {
-        let cls = wide("BUTTON");
-        let txt = wide(text);
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            id as usize as Hmenu,
-            h_inst,
-            null_mut(),
-        );
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        hwnd
+    unsafe fn set_combo_items(cmb: Hwnd, items: &[&str], selected: usize) {
+        SendMessageW(cmb, CB_RESETCONTENT, 0, 0);
+        for it in items {
+            let w = wide(it);
+            SendMessageW(cmb, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        SendMessageW(cmb, CB_SETCURSEL, selected.min(items.len().saturating_sub(1)), 0);
     }
 
-    unsafe fn load_app_icon(h_inst: Hinstance) -> Hicon {
-        let custom = LoadIconW(h_inst, 1 as *const u16);
-        if !custom.is_null() {
-            custom
+    unsafe fn get_check(hwnd: Hwnd) -> bool {
+        SendMessageW(hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
+    }
+
+    unsafe fn set_check(hwnd: Hwnd, on: bool) {
+        SendMessageW(hwnd, BM_SETCHECK, if on { BST_CHECKED } else { BST_UNCHECKED }, 0);
+    }
+
+    unsafe fn get_combo(hwnd: Hwnd) -> usize {
+        let r = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+        if r < 0 { 0 } else { r as usize }
+    }
+
+    unsafe fn make_tray_data(hwnd: Hwnd, st: &UiState) -> NotifyIconDataW {
+        let mut nid: NotifyIconDataW = zeroed();
+        nid.cb_size = size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = hwnd;
+        nid.u_id = 1;
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.u_callback_message = WM_TRAYICON;
+        nid.h_icon = if !st.icon_small.is_null() {
+            st.icon_small
         } else {
-            LoadIconW(null_mut(), IDI_APPLICATION)
-        }
-    }
-
-    unsafe fn load_small_icon(h_inst: Hinstance) -> (Hicon, bool) {
-        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-        let small = LoadImageW(h_inst, 1 as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
-        if !small.is_null() {
-            (small, true)
-        } else {
-            (load_app_icon(h_inst), false)
-        }
+            st.icon_big
+        };
+        copy_wide_fixed(&format!("DualSense Bridge v{APP_VERSION}"), &mut nid.sz_tip);
+        nid
     }
 
     unsafe fn add_tray_icon(hwnd: Hwnd, st: &mut UiState) -> bool {
-        if st.tray_icon.is_null() {
-            let (ico, owned) = load_small_icon(st.h_inst);
-            st.tray_icon = ico;
-            st.tray_icon_owned = owned;
+        let nid = make_tray_data(hwnd, st);
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        if ok {
+            let mut ver: NotifyIconDataW = zeroed();
+            ver.cb_size = size_of::<NotifyIconDataW>() as u32;
+            ver.hwnd = hwnd;
+            ver.u_id = 1;
+            ver.u_timeout_or_version = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver);
         }
-        let mut nid: NotifyIconDataW = zeroed();
-        nid.cb_size = size_of::<NotifyIconDataW>() as u32;
-        nid.hwnd = hwnd;
-        nid.u_id = TRAY_UID;
-        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        nid.u_callback_message = WM_TRAYICON;
-        nid.h_icon = st.tray_icon;
-        let tip = wide("DualSense Bridge — Click to Open");
-        let copy_len = tip.len().min(nid.sz_tip.len());
-        nid.sz_tip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        Shell_NotifyIconW(NIM_ADD, &mut nid) != 0
+        st.tray_added = ok;
+        ok
     }
 
-    unsafe fn show_tray_minimized_balloon(hwnd: Hwnd) {
-        let mut nid: NotifyIconDataW = zeroed();
-        nid.cb_size = size_of::<NotifyIconDataW>() as u32;
-        nid.hwnd = hwnd;
-        nid.u_id = TRAY_UID;
-        nid.u_flags = NIF_INFO;
-        nid.dw_info_flags = NIIF_INFO;
-        let title = wide("DualSense Bridge");
-        let t_len = title.len().min(nid.sz_info_title.len());
-        nid.sz_info_title[..t_len].copy_from_slice(&title[..t_len]);
-        let body = wide("Still running in the system tray (bottom-right ^). Click the DualSense icon anytime to reopen.");
-        let b_len = body.len().min(nid.sz_info.len());
-        nid.sz_info[..b_len].copy_from_slice(&body[..b_len]);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
-    }
-
-    unsafe fn restore_and_focus_window(hwnd: Hwnd, st: Option<&UiState>) {
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        if let Some(st) = st {
-            if st.active_tab == 1 {
-                SetTimer(hwnd, TIMER_CANVAS_ID, 33, null());
-            }
-        }
-    }
-
-    unsafe fn remove_tray_icon(hwnd: Hwnd) {
-        let mut nid: NotifyIconDataW = zeroed();
-        nid.cb_size = size_of::<NotifyIconDataW>() as u32;
-        nid.hwnd = hwnd;
-        nid.u_id = TRAY_UID;
-        let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
-    }
-
-    unsafe fn show_tray_menu(hwnd: Hwnd) {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
+    unsafe fn show_tray_balloon(hwnd: Hwnd, st: &UiState, title: &str, body: &str) {
+        if !st.tray_added {
             return;
         }
-        let open_s = wide("Open DualSense Bridge");
-        let update_s = wide(&format!("Check for Updates (v{APP_VERSION})..."));
-        let install_s = wide("Install Missing Drivers (usbip + HidHide)");
-        let reattach_s = wide("Re-Attach Virtual USB");
-        let pwr_s = wide("Power Off Controller");
-        let quit_s = wide("Quit DualSense Bridge");
+        let mut nid = make_tray_data(hwnd, st);
+        nid.u_flags |= NIF_INFO;
+        nid.dw_info_flags = NIIF_INFO;
+        copy_wide_fixed(title, &mut nid.sz_info_title);
+        copy_wide_fixed(body, &mut nid.sz_info);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 
-        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN as usize, open_s.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATE as usize, update_s.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_INSTALL_DEPS as usize, install_s.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_REATTACH as usize, reattach_s.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_POWEROFF as usize, pwr_s.as_ptr());
+    unsafe fn update_tray_tooltip(hwnd: Hwnd, st: &UiState, text: &str) {
+        if !st.tray_added {
+            return;
+        }
+        let mut nid = make_tray_data(hwnd, st);
+        nid.u_flags = NIF_TIP | NIF_SHOWTIP;
+        copy_wide_fixed(text, &mut nid.sz_tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn remove_tray_icon(hwnd: Hwnd, st: &mut UiState) {
+        if !st.tray_added {
+            return;
+        }
+        let mut nid: NotifyIconDataW = zeroed();
+        nid.cb_size = size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = hwnd;
+        nid.u_id = 1;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        st.tray_added = false;
+    }
+
+    unsafe fn show_main_window(hwnd: Hwnd, st: &mut UiState) {
+        ShowWindow(hwnd, SW_RESTORE);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+        UpdateWindow(hwnd);
+        SetTimer(hwnd, TIMER_REFRESH_ID, 500, null());
+        if st.active_tab == 2 {
+            SetTimer(hwnd, TIMER_CANVAS_ID, 33, null());
+        }
+        refresh_live_status(hwnd, st);
+    }
+
+    unsafe fn hide_to_tray(hwnd: Hwnd, st: &mut UiState) {
+        if !st.tray_added {
+            add_tray_icon(hwnd, st);
+        }
+        KillTimer(hwnd, TIMER_REFRESH_ID);
+        KillTimer(hwnd, TIMER_CANVAS_ID);
+        ShowWindow(hwnd, SW_HIDE);
+        if !st.tray_balloon_shown {
+            st.tray_balloon_shown = true;
+            let tr = strings(st.lang);
+            show_tray_balloon(hwnd, st, tr.tray_balloon_title, tr.tray_balloon_body);
+        }
+    }
+
+    unsafe fn show_tray_menu(hwnd: Hwnd, st: &mut UiState) {
+        let tr = strings(st.lang);
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW as usize, wide(tr.tray_open).as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_UPDATE as usize,
+            wide(tr.tray_check_updates).as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT as usize, quit_s.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_REATTACH as usize,
+            wide(tr.tray_reattach).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_POWER_OFF as usize,
+            wide(tr.tray_power_off).as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT as usize, wide(tr.tray_quit).as_ptr());
 
         let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(
+        let cmd = TrackPopupMenu(
             menu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             pt.x,
             pt.y,
             0,
             hwnd,
             null(),
-        );
+        ) as u32;
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+
+        match cmd {
+            ID_TRAY_SHOW => show_main_window(hwnd, st),
+            ID_TRAY_UPDATE => {
+                show_main_window(hwnd, st);
+                spawn_update_check(hwnd, st, false);
+            }
+            ID_TRAY_REATTACH => {
+                let _ = st.mgr.reattach_usbip();
+            }
+            ID_TRAY_POWER_OFF => {
+                let _ = st.mgr.power_off_controller();
+            }
+            ID_TRAY_QUIT => {
+                remove_tray_icon(hwnd, st);
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
     }
 
-    unsafe fn populate_controls(hwnd: Hwnd, st: &mut UiState) {
+    /// Populates all static text & dropdown items for the selected `Lang` without restarting!
+    unsafe fn apply_language(hwnd: Hwnd, st: &mut UiState) {
+        let lang = st.lang;
+        let tr = strings(lang);
         let s = st.mgr.settings();
-        let h_inst = st.h_inst;
 
-        // Title header
-        let h_title = make_label(
-            hwnd,
-            h_inst,
-            &format!("DualSense Bridge v{APP_VERSION}  —  Windows Driver Settings"),
-            20,
-            12,
-            600,
-            24,
-            st.font_title,
+        st.set_text(st.btn_tab_main, tr.tab_main);
+        st.set_text(st.btn_tab_settings, tr.tab_settings);
+        st.set_text(st.btn_tab_test, tr.tab_test);
+        st.set_text(st.btn_quit, tr.btn_quit);
+
+        // Main tab headers & buttons
+        st.set_text(st.hdr_conn, tr.card_connection);
+        st.set_text(st.btn_cloak, tr.btn_cloak_bt);
+        st.set_text(st.btn_uncloak, tr.btn_uncloak);
+        st.set_text(st.hdr_drivers, tr.card_drivers);
+        st.set_text(st.lbl_steam_tip, tr.tip_steam_input);
+        st.set_text(st.hdr_metrics, tr.card_metrics);
+        st.set_text(st.hdr_bt, tr.card_bt_checker);
+        st.set_text(st.btn_recheck_bt, tr.btn_recheck_bt);
+        st.set_text(st.btn_power_off, tr.btn_power_off);
+        st.set_text(
+            st.btn_check_update,
+            if UPDATE_BUSY.load(Ordering::Relaxed) {
+                tr.btn_checking_updates
+            } else {
+                tr.btn_check_updates
+            },
         );
-        st.accent_labels.push(h_title);
+        st.set_text(st.btn_reattach, tr.btn_reconnect);
+        st.set_text(st.btn_tray, tr.btn_minimize_tray);
 
-        let h_sub = make_label(
-            hwnd,
-            h_inst,
-            "Native USB DualSense Driver over Bluetooth — Adaptive Triggers, HD Haptics & Audio",
-            20,
-            36,
-            600,
-            18,
-            st.font_small,
+        // Settings tab grouped cards
+        st.set_text(st.hdr_grp_system, tr.grp_system);
+        st.set_text(st.lbl_lang, tr.lbl_language);
+        st.set_text(st.chk_enabled, tr.chk_bridge_enabled);
+        st.set_text(st.chk_auto_attach, tr.chk_auto_attach);
+        st.set_text(st.chk_synth_mac, tr.chk_synthetic_mac);
+        st.set_text(st.chk_hidhide, tr.chk_hidhide_auto);
+        st.set_text(st.chk_keepalive, tr.chk_keepalive);
+        st.set_text(st.chk_startup, tr.chk_start_windows);
+        st.set_text(st.chk_min_tray, tr.chk_min_tray);
+        st.set_text(st.chk_auto_updates, tr.chk_auto_updates);
+
+        st.set_text(st.hdr_grp_triggers, tr.grp_triggers_led);
+        st.set_text(st.lbl_idle_off, tr.lbl_idle_off);
+        st.set_text(st.lbl_trig_cap, tr.lbl_trigger_cap);
+        st.set_text(st.lbl_lightbar, tr.lbl_lightbar);
+        st.set_text(st.lbl_led_bright, tr.lbl_led_bright);
+
+        st.set_text(st.hdr_grp_audio, tr.grp_audio_haptics);
+        st.set_text(st.chk_speaker, tr.chk_speaker);
+        st.set_text(st.chk_mute_silent, tr.chk_mute_silent);
+        st.set_text(st.chk_mic_duplex, tr.chk_mic_duplex);
+        st.set_text(st.chk_double_0x39, tr.chk_double_0x39);
+        st.set_text(st.chk_footstep_boost, tr.chk_footstep_boost);
+        st.set_text(st.lbl_quad_tip, tr.tip_quadraphonic);
+
+        st.set_text(st.hdr_grp_latency, tr.grp_latency_bt);
+        st.set_text(st.chk_weak_bt, tr.chk_weak_bt_mode);
+        st.set_text(st.lbl_bt_buf, tr.lbl_bt_buffer);
+        st.set_text(st.lbl_max_lat, tr.lbl_max_lat);
+        st.set_text(st.btn_reset, tr.btn_reset_defaults);
+        st.set_text(st.btn_low_lat, tr.btn_low_lat_preset);
+
+        // Repopulate Settings dropdowns in active language preserving current selections
+        populate_settings_combos(st, &s);
+
+        // Test tab
+        st.set_text(st.hdr_test_trig, tr.grp_test_triggers);
+        st.set_text(st.btn_test_apply_trig, tr.btn_apply_triggers);
+        st.set_text(st.btn_test_clear_trig, tr.btn_release_triggers);
+        st.set_text(st.hdr_test_sound, tr.grp_test_sound);
+        st.set_text(st.btn_test_chime, tr.btn_test_chime);
+        st.set_text(st.btn_test_haptics, tr.btn_test_haptics);
+        st.set_text(st.btn_test_footsteps, tr.btn_test_footsteps);
+        st.set_text(st.btn_test_rumble, tr.btn_test_rumble);
+        st.set_text(st.lbl_test_opus_tip, tr.tip_test_opus);
+
+        let cur_l2 = get_combo(st.cmb_test_l2);
+        let cur_r2 = get_combo(st.cmb_test_r2);
+        let preset_labels: Vec<&str> = (0..8)
+            .map(|i| trigger_preset_label(lang, TriggerPreset::from_index(i)))
+            .collect();
+        set_combo_items(st.cmb_test_l2, &preset_labels, cur_l2);
+        set_combo_items(st.cmb_test_r2, &preset_labels, cur_r2);
+
+        refresh_live_status(hwnd, st);
+        set_pad_canvas_dpi(st.pad_canvas, st.dpi);
+        update_pad_canvas(st.pad_canvas, st.mgr.live_input(), st.mgr.is_bt_connected(), st.lang);
+        InvalidateRect(hwnd, null(), 1);
+    }
+
+    unsafe fn populate_settings_combos(st: &mut UiState, s: &BridgeSettings) {
+        let tr = strings(st.lang);
+        set_combo_items(
+            st.cmb_lang,
+            &["English", "Русский"],
+            if st.lang == Lang::Ru { 1 } else { 0 },
         );
-        st.muted_labels.push(h_sub);
-
-        // Live status panel lines (card background painted in WM_ERASEBKGND)
-        st.lbl_ctrl = make_label(hwnd, h_inst, "Controller: Waiting...", 30, 66, 584, 18, st.font_section);
-        st.lbl_usb = make_label(hwnd, h_inst, "Virtual USB: Initializing...", 30, 86, 584, 18, st.font_body);
-        st.lbl_stats = make_label(hwnd, h_inst, "Packets: —", 30, 106, 456, 18, st.font_small);
-        st.lbl_deps = make_label(hwnd, h_inst, "Drivers: Probing...", 30, 124, 456, 18, st.font_small);
-        st.lbl_status = make_label(hwnd, h_inst, "Status: Ready", 30, 144, 584, 18, st.font_small);
-        st.btn_install_deps = make_button(
-            hwnd,
-            h_inst,
-            ID_BTN_INSTALL_DEPS,
-            "Install Drivers",
-            494,
-            114,
-            120,
-            26,
-            st.font_small,
-        );
-        st.card_labels.extend_from_slice(&[
-            st.lbl_ctrl,
-            st.lbl_usb,
-            st.lbl_stats,
-            st.lbl_deps,
-            st.lbl_status,
-        ]);
-        st.muted_labels.extend_from_slice(&[st.lbl_stats, st.lbl_deps, st.lbl_status]);
-
-        // --- Tab Bar (Settings | Hardware Test | Check Updates) ---
-        make_button(hwnd, h_inst, ID_TAB_SETTINGS, "Settings", 20, 176, 136, 26, st.font_section);
-        make_button(hwnd, h_inst, ID_TAB_TEST, "Hardware Test", 162, 176, 148, 26, st.font_section);
-        make_button(hwnd, h_inst, ID_BTN_CHECK_UPDATE, "Check Updates", 494, 176, 126, 26, st.font_small);
-
-        // =========================================================================
-        // TAB 0: Settings (Bridge & Connection + HD Haptics & Controller Audio)
-        // =========================================================================
-        let lx = 20;
-        let lw = 290;
-        let y_off = 38;
-        let sec_l = make_label(hwnd, h_inst, "Bridge & Connection", lx, 180 + y_off, lw, 20, st.font_section);
-        st.accent_labels.push(sec_l);
-        st.settings_ctrls.push(sec_l);
-
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_ENABLE, "Enable Virtual USB Bridge", lx, 206 + y_off, lw, st.font_body, s.bridge_enabled));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_AUTO_ATTACH, "Auto-Attach Virtual USB (usbip-win2)", lx, 232 + y_off, lw, st.font_body, s.auto_attach_usbip));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_SYNTH_MAC, "Synthetic USB MAC (Prevents BT Disconnect)", lx, 258 + y_off, lw, st.font_body, s.synthetic_mac));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_HIDHIDE, "HidHide: Cloak Raw BT Controller", lx, 284 + y_off, lw, st.font_body, s.hidhide_cloak_bt));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_KEEPALIVE, "Keep-Alive (Prevent Controller Sleep)", lx, 310 + y_off, lw, st.font_body, s.keepalive_enabled));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_START_WIN, "Start with Windows (Minimized)", lx, 336 + y_off, lw, st.font_body, s.start_with_windows));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_MIN_TRAY, "Minimize to System Tray on Close", lx, 362 + y_off, lw, st.font_body, s.minimize_to_tray));
-
-        let l_idle = make_label(hwnd, h_inst, "Idle Auto Power-Off:", lx, 394 + y_off, lw, 18, st.font_small);
-        st.muted_labels.push(l_idle);
-        st.settings_ctrls.push(l_idle);
         let idle_idx = match s.idle_power_off_minutes {
             10 => 1,
             15 => 2,
             30 => 3,
+            60 => 4,
             _ => 0,
         };
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_IDLE,
-            lx,
-            413 + y_off,
-            lw,
-            st.font_body,
-            &["Disabled", "10 minutes", "15 minutes", "30 minutes"],
-            idle_idx,
-        ));
-
-        let l_trig = make_label(hwnd, h_inst, "Adaptive Trigger Force Cap:", lx, 446 + y_off, lw, 18, st.font_small);
-        st.muted_labels.push(l_trig);
-        st.settings_ctrls.push(l_trig);
-        let trig_idx = match s.trigger_power_cap {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 4,
-        };
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_TRIGGER_CAP,
-            lx,
-            465 + y_off,
-            lw,
-            st.font_body,
-            &[
-                "100% Native Force",
-                "87.5% Force",
-                "75% Force",
-                "62.5% Force",
-                "50% Force (Light)",
-            ],
-            trig_idx,
-        ));
-
-        let l_lb = make_label(hwnd, h_inst, "Lightbar Mode:", lx, 498 + y_off, lw, 18, st.font_small);
-        st.muted_labels.push(l_lb);
-        st.settings_ctrls.push(l_lb);
+        set_combo_items(st.cmb_idle_off, &tr.idle_opts, idle_idx);
+        set_combo_items(
+            st.cmb_trig_cap,
+            &tr.trig_cap_opts,
+            (s.trigger_power_cap as usize).min(4),
+        );
         let lb_idx = match s.lightbar_mode {
             LightbarMode::GameNative => 0,
             LightbarMode::BatteryGradient => 1,
-            LightbarMode::StaticRgb(0, 80, 255) => 2,
-            LightbarMode::StaticRgb(0, 210, 255) => 3,
-            LightbarMode::StaticRgb(255, 160, 0) => 4,
-            LightbarMode::StaticRgb(0, 0, 0) => 5,
-            LightbarMode::StaticRgb(_, _, _) => 2,
+            LightbarMode::StaticRgb(0, 140, 255) => 2,
+            LightbarMode::StaticRgb(255, 165, 0) => 3,
+            LightbarMode::StaticRgb(_, _, _) => 4,
         };
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_LIGHTBAR,
-            lx,
-            517 + y_off,
-            lw,
-            st.font_body,
-            &[
-                "Game Native (Dynamic RGB)",
-                "Battery Level Indicator",
-                "Static PlayStation Blue",
-                "Static Cyan",
-                "Static Amber",
-                "Off",
-            ],
-            lb_idx,
-        ));
-
-        let l_led = make_label(hwnd, h_inst, "Player LED Brightness:", lx, 550 + y_off, lw, 18, st.font_small);
-        st.muted_labels.push(l_led);
-        st.settings_ctrls.push(l_led);
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_LED_BRIGHT,
-            lx,
-            569 + y_off,
-            lw,
-            st.font_body,
-            &["High", "Medium", "Low"],
+        set_combo_items(st.cmb_lightbar, &tr.lightbar_opts, lb_idx);
+        set_combo_items(
+            st.cmb_led_bright,
+            &tr.led_bright_opts,
             (s.led_brightness as usize).min(2),
-        ));
-
-        // Right Column: HD Haptics & Audio
-        let rx = 330;
-        let rw = 290;
-        let sec_r = make_label(hwnd, h_inst, "HD Haptics & Controller Audio", rx, 180 + y_off, rw, 20, st.font_section);
-        st.accent_labels.push(sec_r);
-        st.settings_ctrls.push(sec_r);
-
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_SPEAKER, "Controller Speaker & 3.5mm Audio (Opus)", rx, 206 + y_off, rw, st.font_body, s.speaker_enabled));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_MUTE_SILENT, "Auto-Mute Speaker Amp When Silent", rx, 232 + y_off, rw, st.font_body, s.mute_amp_when_silent));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_MIC_DUPLEX, "Bluetooth Mic Duplex (0xD4 -> USB Mic)", rx, 258 + y_off, rw, st.font_body, s.mic_duplex_enabled));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_DOUBLE_0X39, "Double-Frame 0x39 (21.3ms Smooth)", rx, 284 + y_off, rw, st.font_body, s.double_frame_0x39));
-        st.settings_ctrls.push(make_checkbox(hwnd, h_inst, ID_CHK_FOOTSTEP_BOOST, "Micro-Haptics & Texture Detail Boost", rx, 310 + y_off, rw, st.font_body, s.footstep_boost));
-
-        let gain_pct = (s.haptics_gain * 100.0).round() as i32;
-        st.lbl_gain = make_label(
-            hwnd,
-            h_inst,
-            &format!("HD Haptics Gain: {}%", gain_pct),
-            rx,
-            340 + y_off,
-            rw,
-            18,
-            st.font_body,
         );
-        st.settings_ctrls.push(st.lbl_gain);
-
-        let tb_cls = wide("msctls_trackbar32");
-        let empty = wide("");
-        st.sld_haptics = CreateWindowExW(
-            0,
-            tb_cls.as_ptr(),
-            empty.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS,
-            rx,
-            358 + y_off,
-            rw,
-            28,
-            hwnd,
-            ID_SLD_HAPTICS as usize as Hmenu,
-            h_inst,
-            null_mut(),
-        );
-        SetWindowTheme(st.sld_haptics, empty.as_ptr(), empty.as_ptr());
-        SendMessageW(st.sld_haptics, TBM_SETRANGEMIN, 0, 25);
-        SendMessageW(st.sld_haptics, TBM_SETRANGEMAX, 0, 300);
-        SendMessageW(st.sld_haptics, TBM_SETTICFREQ, 25, 0);
-        SendMessageW(st.sld_haptics, TBM_SETPOS, 1, gain_pct.clamp(25, 300) as isize);
-        st.settings_ctrls.push(st.sld_haptics);
-
-        let l_buf = make_label(hwnd, h_inst, "Bluetooth Audio Buffer Length:", rx, 396 + y_off, rw, 18, st.font_small);
-        st.muted_labels.push(l_buf);
-        st.settings_ctrls.push(l_buf);
         let buf_idx = match s.bt_buffer_length {
             0..=33 => 0,
-            34..=42 => 1,
-            43..=54 => 2,
-            55..=68 => 3,
+            34..=40 => 1,
+            41..=54 => 2,
+            55..=70 => 3,
             _ => 4,
         };
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_BT_BUF,
-            rx,
-            415 + y_off,
-            rw,
-            st.font_body,
-            &[
-                "32 (Ultra-Low Latency)",
-                "36 (Snappy — Recommended)",
-                "48 (Balanced)",
-                "64 (Stable)",
-                "80 (High-Jitter BT)",
-            ],
-            buf_idx,
-        ));
-
-        let l_lat = make_label(hwnd, h_inst, "Max Haptic Queue Latency:", rx, 450 + y_off, rw, 18, st.font_small);
-        st.muted_labels.push(l_lat);
-        st.settings_ctrls.push(l_lat);
+        set_combo_items(st.cmb_bt_buf, &tr.bt_buf_opts, buf_idx);
         let lat_idx = match s.max_haptic_latency_ms {
-            0..=50 => 0,
-            51..=70 => 1,
-            71..=90 => 2,
-            _ => 3,
+            0..=38 => 0,
+            39..=54 => 1,
+            55..=72 => 2,
+            73..=100 => 3,
+            _ => 4,
         };
-        st.settings_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_CMB_MAX_LAT,
-            rx,
-            469 + y_off,
-            rw,
-            st.font_body,
-            &["40 ms", "60 ms (Recommended)", "80 ms", "100 ms"],
-            lat_idx,
-        ));
-
-        let tip = make_label(
-            hwnd,
-            h_inst,
-            "Recommended Windows setup:\n\
-             1. Disable Steam Input for native DualSense games.\n\
-             2. Set DualSense Speakers to Quadraphonic\n\
-                (100% mixer vol, Spatial Sound OFF).\n\
-             3. Ensure HidHide shows Cloaked above.",
-            rx,
-            510 + y_off,
-            rw,
-            84,
-            st.font_small,
-        );
-        st.muted_labels.push(tip);
-        st.settings_ctrls.push(tip);
-
-        // =========================================================================
-        // TAB 1: Hardware Test (2D Live DualSense Image + Adaptive Triggers + Sound)
-        // =========================================================================
-        st.pad_canvas = create_pad_canvas(hwnd, h_inst, 20, 218, 600, 258);
-        st.test_ctrls.push(st.pad_canvas);
-
-        let t_trig_hdr = make_label(hwnd, h_inst, "Adaptive Triggers Test", 20, 486, 300, 20, st.font_section);
-        st.accent_labels.push(t_trig_hdr);
-        st.test_ctrls.push(t_trig_hdr);
-
-        let t_l2_lbl = make_label(hwnd, h_inst, "L2:", 20, 514, 24, 20, st.font_body);
-        st.test_ctrls.push(t_l2_lbl);
-        let trigger_items = [
-            "Off (Release)",
-            "Soft Resistance",
-            "Hard Wall",
-            "Weapon Break",
-            "Bow Tension Snap",
-            "Machine Gun Vib",
-            "Progressive Slope",
-            "Galloping Pulse",
-        ];
-        st.test_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_TEST_CMB_L2,
-            46,
-            510,
-            162,
-            st.font_body,
-            &trigger_items,
-            3, // Weapon Break default
-        ));
-
-        let t_r2_lbl = make_label(hwnd, h_inst, "R2:", 218, 514, 24, 20, st.font_body);
-        st.test_ctrls.push(t_r2_lbl);
-        st.test_ctrls.push(make_combo(
-            hwnd,
-            h_inst,
-            ID_TEST_CMB_R2,
-            244,
-            510,
-            162,
-            st.font_body,
-            &trigger_items,
-            4, // Bow Tension Snap default
-        ));
-
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_APPLY_TRIG, "Apply Triggers", 418, 509, 112, 26, st.font_body));
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_RESET_TRIG, "Release", 536, 509, 84, 26, st.font_body));
-
-        let t_snd_hdr = make_label(hwnd, h_inst, "Sound & HD Haptics Test", 20, 550, 320, 20, st.font_section);
-        st.accent_labels.push(t_snd_hdr);
-        st.test_ctrls.push(t_snd_hdr);
-
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_SPEAKER, "Speaker Chime", 20, 576, 145, 30, st.font_body));
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_HAPTICS, "HD Haptics L/R", 171, 576, 145, 30, st.font_body));
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_FOOTSTEP, "Tactile Footsteps", 322, 576, 145, 30, st.font_body));
-        st.test_ctrls.push(make_button(hwnd, h_inst, ID_TEST_BTN_RUMBLE, "Classic Rumble", 473, 576, 147, 30, st.font_body));
-
-        let t_note = make_label(
-            hwnd,
-            h_inst,
-            "Speaker Chime tests real BT Opus audio (needs opus.dll next to .exe); HD Haptics, Triggers & Rumble work without it.",
-            20,
-            614,
-            600,
-            28,
-            st.font_small,
-        );
-        st.muted_labels.push(t_note);
-        st.test_ctrls.push(t_note);
-
-        // Start on Settings tab (hide Hardware Test controls initially)
-        for &c in &st.test_ctrls {
-            ShowWindow(c, SW_HIDE);
-        }
-
-        // Action Bar (always visible)
-        let by = 656;
-        let bh = 30;
-        make_button(hwnd, h_inst, ID_BTN_REATTACH, "Re-Attach USB", 20, by, 122, bh, st.font_body);
-        make_button(hwnd, h_inst, ID_BTN_CLOAK, "Cloak BT", 150, by, 102, bh, st.font_body);
-        make_button(hwnd, h_inst, ID_BTN_UNCLOAK, "Uncloak BT", 260, by, 102, bh, st.font_body);
-        make_button(hwnd, h_inst, ID_BTN_POWEROFF, "Power Off Pad", 370, by, 130, bh, st.font_body);
-        make_button(hwnd, h_inst, ID_BTN_QUIT, "Quit", 510, by, 110, bh, st.font_body);
+        set_combo_items(st.cmb_max_lat, &tr.max_lat_opts, lat_idx);
     }
 
-    unsafe fn switch_tab(hwnd: Hwnd, st: &mut UiState, tab: usize) {
+    unsafe fn build_controls(hwnd: Hwnd, h_inst: Hinstance, st: &mut UiState) {
+        let tr = strings(st.lang);
+
+        // --- Shared Top Header Bar (`y = 0..44`) ---
+        let title_str = format!("DualSense Bridge v{APP_VERSION}");
+        st.lbl_app_title = create_ctrl(
+            st,
+            hwnd,
+            h_inst,
+            "STATIC",
+            &title_str,
+            SS_LEFT,
+            16,
+            10,
+            300,
+            24,
+            0,
+            FontKind::Title,
+        );
+        st.btn_tab_main = create_ctrl(
+            st,
+            hwnd,
+            h_inst,
+            "BUTTON",
+            tr.tab_main,
+            BS_PUSHBUTTON | WS_TABSTOP,
+            344,
+            8,
+            96,
+            28,
+            ID_TAB_MAIN,
+            FontKind::Bold,
+        );
+        st.btn_tab_settings = create_ctrl(
+            st,
+            hwnd,
+            h_inst,
+            "BUTTON",
+            tr.tab_settings,
+            BS_PUSHBUTTON | WS_TABSTOP,
+            446,
+            8,
+            96,
+            28,
+            ID_TAB_SETTINGS,
+            FontKind::Bold,
+        );
+        st.btn_tab_test = create_ctrl(
+            st,
+            hwnd,
+            h_inst,
+            "BUTTON",
+            tr.tab_test,
+            BS_PUSHBUTTON | WS_TABSTOP,
+            548,
+            8,
+            96,
+            28,
+            ID_TAB_TEST,
+            FontKind::Bold,
+        );
+        for b in [st.btn_tab_main, st.btn_tab_settings, st.btn_tab_test] {
+            apply_dark_theme(b, "DarkMode_Explorer");
+        }
+
+        // =========================================================================
+        // TAB 0: MAIN (OVERVIEW + BLUETOOTH CHECKER) — `y = 52..516`
+        // =========================================================================
+
+        // Card 1: Connection & Controller (`x=16..644, y=52..158`)
+        st.hdr_conn = create_ctrl(st, hwnd, h_inst, "STATIC", tr.card_connection, SS_LEFT, 28, 60, 290, 17, 0, FontKind::Section);
+        st.lbl_conn_badge = create_ctrl(st, hwnd, h_inst, "STATIC", tr.status_waiting_pad, SS_RIGHT, 330, 60, 302, 17, 0, FontKind::Bold);
+        st.lbl_pad_model = create_ctrl(st, hwnd, h_inst, "STATIC", "—", SS_LEFT, 28, 82, 360, 18, 0, FontKind::Ui);
+        st.lbl_audio_jack = create_ctrl(st, hwnd, h_inst, "STATIC", tr.jack_speaker, SS_RIGHT, 396, 82, 236, 18, 0, FontKind::Small);
+        st.lbl_vusb_state = create_ctrl(st, hwnd, h_inst, "STATIC", tr.vusb_waiting, SS_LEFT, 28, 104, 340, 18, 0, FontKind::Small);
+        st.lbl_stream_state = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_RIGHT, 376, 104, 256, 18, 0, FontKind::Small);
+        st.lbl_hidhide_state = create_ctrl(st, hwnd, h_inst, "STATIC", tr.hidhide_waiting, SS_LEFT, 28, 129, 396, 18, 0, FontKind::Small);
+        st.btn_cloak = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_cloak_bt, BS_PUSHBUTTON | WS_TABSTOP, 434, 125, 96, 25, ID_BTN_CLOAK, FontKind::Small);
+        st.btn_uncloak = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_uncloak, BS_PUSHBUTTON | WS_TABSTOP, 536, 125, 96, 25, ID_BTN_UNCLOAK, FontKind::Small);
+
+        // Card Row 2 Left: Drivers & Runtime (`x=16..324, y=168..258`)
+        st.hdr_drivers = create_ctrl(st, hwnd, h_inst, "STATIC", tr.card_drivers, SS_LEFT, 28, 176, 174, 17, 0, FontKind::Section);
+        st.btn_install_deps = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_install_drivers, BS_PUSHBUTTON | WS_TABSTOP, 208, 173, 106, 23, ID_BTN_INSTALL_DEPS, FontKind::Small);
+        st.lbl_drivers_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 200, 286, 17, 0, FontKind::Small);
+        st.lbl_opus_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 219, 286, 17, 0, FontKind::Small);
+        st.lbl_steam_tip = create_ctrl(st, hwnd, h_inst, "STATIC", tr.tip_steam_input, SS_LEFT, 28, 238, 286, 16, 0, FontKind::Small);
+
+        // Card Row 2 Right: Live Latency & Link (`x=336..644, y=168..258`)
+        st.hdr_metrics = create_ctrl(st, hwnd, h_inst, "STATIC", tr.card_metrics, SS_LEFT, 348, 176, 284, 17, 0, FontKind::Section);
+        st.lbl_poll_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 348, 200, 284, 17, 0, FontKind::Small);
+        st.lbl_tx_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 348, 219, 284, 17, 0, FontKind::Small);
+        st.lbl_pkts_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 348, 238, 284, 16, 0, FontKind::Small);
+
+        // Card 3: Bluetooth Adapter & Link Health Checker (`x=16..644, y=268..452`)
+        st.hdr_bt = create_ctrl(st, hwnd, h_inst, "STATIC", tr.card_bt_checker, SS_LEFT, 28, 276, 360, 17, 0, FontKind::Section);
+        st.lbl_bt_grade = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_RIGHT, 410, 276, 222, 17, 0, FontKind::Bold);
+        st.lbl_bt_adapter = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 299, 604, 18, 0, FontKind::Ui);
+        st.lbl_bt_stats = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 320, 604, 17, 0, FontKind::Small);
+        st.lbl_bt_advice = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 342, 604, 58, 0, FontKind::Small);
+        st.btn_optimize_bt = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_optimize_weak_bt, BS_PUSHBUTTON | WS_TABSTOP, 28, 410, 178, 28, ID_BTN_OPTIMIZE_BT, FontKind::Bold);
+        st.btn_recheck_bt = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_recheck_bt, BS_PUSHBUTTON | WS_TABSTOP, 214, 410, 126, 28, ID_BTN_RECHECK_BT, FontKind::Small);
+        st.btn_power_off = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_power_off, BS_PUSHBUTTON | WS_TABSTOP, 502, 410, 130, 28, ID_BTN_POWER_OFF, FontKind::Small);
+
+        // Quick Actions Row (`y=466..498`)
+        st.btn_check_update = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_check_updates, BS_PUSHBUTTON | WS_TABSTOP, 16, 466, 202, 32, ID_BTN_CHECK_UPDATE, FontKind::Bold);
+        st.btn_reattach = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_reconnect, BS_PUSHBUTTON | WS_TABSTOP, 228, 466, 202, 32, ID_BTN_REATTACH, FontKind::Bold);
+        st.btn_tray = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_minimize_tray, BS_PUSHBUTTON | WS_TABSTOP, 440, 466, 204, 32, ID_BTN_TRAY, FontKind::Bold);
+
+        for b in [
+            st.btn_cloak,
+            st.btn_uncloak,
+            st.btn_install_deps,
+            st.btn_optimize_bt,
+            st.btn_recheck_bt,
+            st.btn_power_off,
+            st.btn_check_update,
+            st.btn_reattach,
+            st.btn_tray,
+        ] {
+            apply_dark_theme(b, "DarkMode_Explorer");
+        }
+
+        st.main_ctrls.extend_from_slice(&[
+            st.hdr_conn,
+            st.lbl_conn_badge,
+            st.lbl_pad_model,
+            st.lbl_audio_jack,
+            st.lbl_vusb_state,
+            st.lbl_stream_state,
+            st.lbl_hidhide_state,
+            st.btn_cloak,
+            st.btn_uncloak,
+            st.hdr_drivers,
+            st.btn_install_deps,
+            st.lbl_drivers_row,
+            st.lbl_opus_row,
+            st.lbl_steam_tip,
+            st.hdr_metrics,
+            st.lbl_poll_row,
+            st.lbl_tx_row,
+            st.lbl_pkts_row,
+            st.hdr_bt,
+            st.lbl_bt_grade,
+            st.lbl_bt_adapter,
+            st.lbl_bt_stats,
+            st.lbl_bt_advice,
+            st.btn_optimize_bt,
+            st.btn_recheck_bt,
+            st.btn_power_off,
+            st.btn_check_update,
+            st.btn_reattach,
+            st.btn_tray,
+        ]);
+
+        // =========================================================================
+        // TAB 1: SETTINGS (GROUPED 2x2 CARDS + EN/RU) — `y = 52..516`
+        // =========================================================================
+
+        // Card L1: Bridge & System (`x=16..324, y=52..298`)
+        st.hdr_grp_system = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_system, SS_LEFT, 28, 60, 284, 17, 0, FontKind::Section);
+        st.lbl_lang = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_language, SS_LEFT, 28, 84, 128, 18, 0, FontKind::Small);
+        st.cmb_lang = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 160, 80, 152, 120, ID_CMB_LANG, FontKind::Ui);
+        st.chk_enabled = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_bridge_enabled, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 108, 284, 20, ID_CHK_ENABLED, FontKind::Small);
+        st.chk_auto_attach = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_auto_attach, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 131, 284, 20, ID_CHK_AUTO_ATTACH, FontKind::Small);
+        st.chk_synth_mac = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_synthetic_mac, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 154, 284, 20, ID_CHK_SYNTH_MAC, FontKind::Small);
+        st.chk_hidhide = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_hidhide_auto, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 177, 284, 20, ID_CHK_HIDHIDE, FontKind::Small);
+        st.chk_keepalive = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_keepalive, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 200, 284, 20, ID_CHK_KEEPALIVE, FontKind::Small);
+        st.chk_startup = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_start_windows, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 223, 284, 20, ID_CHK_STARTUP, FontKind::Small);
+        st.chk_min_tray = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_min_tray, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 246, 284, 20, ID_CHK_MIN_TRAY, FontKind::Small);
+        st.chk_auto_updates = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_auto_updates, BS_AUTOCHECKBOX | WS_TABSTOP, 28, 269, 284, 20, ID_CHK_AUTO_UPDATES, FontKind::Small);
+
+        // Card L2: Triggers, Power & Lightbar (`x=16..324, y=308..514`)
+        st.hdr_grp_triggers = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_triggers_led, SS_LEFT, 28, 316, 284, 17, 0, FontKind::Section);
+        st.lbl_idle_off = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_idle_off, SS_LEFT, 28, 338, 284, 16, 0, FontKind::Small);
+        st.cmb_idle_off = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 354, 284, 160, ID_CMB_IDLE_OFF, FontKind::Small);
+        st.lbl_trig_cap = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_trigger_cap, SS_LEFT, 28, 381, 284, 16, 0, FontKind::Small);
+        st.cmb_trig_cap = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 397, 284, 160, ID_CMB_TRIG_CAP, FontKind::Small);
+        st.lbl_lightbar = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_lightbar, SS_LEFT, 28, 424, 284, 16, 0, FontKind::Small);
+        st.cmb_lightbar = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 440, 284, 160, ID_CMB_LIGHTBAR, FontKind::Small);
+        st.lbl_led_bright = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_led_bright, SS_LEFT, 28, 467, 284, 16, 0, FontKind::Small);
+        st.cmb_led_bright = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 483, 284, 120, ID_CMB_LED_BRIGHT, FontKind::Small);
+
+        // Card R1: Audio & HD Haptics (`x=336..644, y=52..308`)
+        st.hdr_grp_audio = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_audio_haptics, SS_LEFT, 348, 60, 284, 17, 0, FontKind::Section);
+        st.chk_speaker = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_speaker, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 84, 284, 20, ID_CHK_SPEAKER, FontKind::Small);
+        st.chk_mute_silent = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_mute_silent, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 107, 284, 20, ID_CHK_MUTE_SILENT, FontKind::Small);
+        st.chk_mic_duplex = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_mic_duplex, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 130, 284, 20, ID_CHK_MIC_DUPLEX, FontKind::Small);
+        st.chk_double_0x39 = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_double_0x39, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 153, 284, 20, ID_CHK_DOUBLE_0X39, FontKind::Small);
+        st.chk_footstep_boost = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_footstep_boost, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 176, 284, 20, ID_CHK_FOOTSTEP_BOOST, FontKind::Small);
+        st.lbl_gain = create_ctrl(st, hwnd, h_inst, "STATIC", "HD Haptics Gain: 100%", SS_LEFT, 348, 205, 284, 17, 0, FontKind::Bold);
+        st.sld_haptics = create_ctrl(st, hwnd, h_inst, "msctls_trackbar32", "", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 344, 224, 290, 28, ID_SLD_HAPTICS, FontKind::Small);
+        SendMessageW(st.sld_haptics, TBM_SETRANGE, 1, (200 << 16) | 10);
+        SendMessageW(st.sld_haptics, TBM_SETTICFREQ, 25, 0);
+        st.lbl_quad_tip = create_ctrl(st, hwnd, h_inst, "STATIC", tr.tip_quadraphonic, SS_LEFT, 348, 258, 284, 40, 0, FontKind::Small);
+
+        // Card R2: Latency & Bluetooth (`x=336..644, y=318..514`)
+        st.hdr_grp_latency = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_latency_bt, SS_LEFT, 348, 326, 284, 17, 0, FontKind::Section);
+        st.chk_weak_bt = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.chk_weak_bt_mode, BS_AUTOCHECKBOX | WS_TABSTOP, 348, 350, 284, 20, ID_CHK_WEAK_BT, FontKind::Small);
+        st.lbl_bt_buf = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_bt_buffer, SS_LEFT, 348, 377, 284, 16, 0, FontKind::Small);
+        st.cmb_bt_buf = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 348, 394, 284, 160, ID_CMB_BT_BUF, FontKind::Small);
+        st.lbl_max_lat = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_max_lat, SS_LEFT, 348, 424, 284, 16, 0, FontKind::Small);
+        st.cmb_max_lat = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 348, 441, 284, 160, ID_CMB_MAX_LAT, FontKind::Small);
+        st.btn_reset = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_reset_defaults, BS_PUSHBUTTON | WS_TABSTOP, 348, 476, 136, 28, ID_BTN_RESET, FontKind::Small);
+        st.btn_low_lat = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_low_lat_preset, BS_PUSHBUTTON | WS_TABSTOP, 496, 476, 136, 28, ID_BTN_LOW_LAT, FontKind::Small);
+
+        for c in [
+            st.cmb_lang,
+            st.cmb_idle_off,
+            st.cmb_trig_cap,
+            st.cmb_lightbar,
+            st.cmb_led_bright,
+            st.cmb_bt_buf,
+            st.cmb_max_lat,
+        ] {
+            apply_dark_theme(c, "DarkMode_CFD");
+        }
+        for c in [
+            st.chk_enabled,
+            st.chk_auto_attach,
+            st.chk_synth_mac,
+            st.chk_hidhide,
+            st.chk_keepalive,
+            st.chk_startup,
+            st.chk_min_tray,
+            st.chk_auto_updates,
+            st.chk_speaker,
+            st.chk_mute_silent,
+            st.chk_mic_duplex,
+            st.chk_double_0x39,
+            st.chk_footstep_boost,
+            st.chk_weak_bt,
+            st.btn_reset,
+            st.btn_low_lat,
+        ] {
+            apply_dark_theme(c, "DarkMode_Explorer");
+        }
+
+        st.settings_ctrls.extend_from_slice(&[
+            st.hdr_grp_system,
+            st.lbl_lang,
+            st.cmb_lang,
+            st.chk_enabled,
+            st.chk_auto_attach,
+            st.chk_synth_mac,
+            st.chk_hidhide,
+            st.chk_keepalive,
+            st.chk_startup,
+            st.chk_min_tray,
+            st.chk_auto_updates,
+            st.hdr_grp_triggers,
+            st.lbl_idle_off,
+            st.cmb_idle_off,
+            st.lbl_trig_cap,
+            st.cmb_trig_cap,
+            st.lbl_lightbar,
+            st.cmb_lightbar,
+            st.lbl_led_bright,
+            st.cmb_led_bright,
+            st.hdr_grp_audio,
+            st.chk_speaker,
+            st.chk_mute_silent,
+            st.chk_mic_duplex,
+            st.chk_double_0x39,
+            st.chk_footstep_boost,
+            st.lbl_gain,
+            st.sld_haptics,
+            st.lbl_quad_tip,
+            st.hdr_grp_latency,
+            st.chk_weak_bt,
+            st.lbl_bt_buf,
+            st.cmb_bt_buf,
+            st.lbl_max_lat,
+            st.cmb_max_lat,
+            st.btn_reset,
+            st.btn_low_lat,
+        ]);
+
+        // =========================================================================
+        // TAB 2: TEST (GDI+ VECTOR CANVAS + TRIGGERS + SOUND/HAPTICS) — `y = 52..516`
+        // =========================================================================
+        st.pad_canvas = create_pad_canvas(
+            hwnd,
+            h_inst,
+            scale_px(16, st.dpi),
+            scale_px(52, st.dpi),
+            scale_px(628, st.dpi),
+            scale_px(284, st.dpi),
+            st.dpi,
+            st.lang,
+        );
+        st.layout_items.push(LayoutItem {
+            hwnd: st.pad_canvas,
+            x: 16,
+            y: 52,
+            w: 628,
+            h: 284,
+            font: FontKind::Ui,
+        });
+
+        // Card T1: Adaptive Triggers Test (`x=16..644, y=346..420`)
+        st.hdr_test_trig = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_test_triggers, SS_LEFT, 28, 354, 400, 17, 0, FontKind::Section);
+        st.lbl_test_l2 = create_ctrl(st, hwnd, h_inst, "STATIC", "L2:", SS_LEFT, 28, 381, 24, 18, 0, FontKind::Bold);
+        st.cmb_test_l2 = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 54, 377, 162, 200, ID_TEST_CMB_L2, FontKind::Small);
+        st.lbl_test_r2 = create_ctrl(st, hwnd, h_inst, "STATIC", "R2:", SS_LEFT, 224, 381, 24, 18, 0, FontKind::Bold);
+        st.cmb_test_r2 = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 250, 377, 162, 200, ID_TEST_CMB_R2, FontKind::Small);
+        st.btn_test_apply_trig = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_apply_triggers, BS_PUSHBUTTON | WS_TABSTOP, 422, 376, 114, 27, ID_TEST_BTN_APPLY_TRIG, FontKind::Bold);
+        st.btn_test_clear_trig = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_release_triggers, BS_PUSHBUTTON | WS_TABSTOP, 542, 376, 90, 27, ID_TEST_BTN_CLEAR_TRIG, FontKind::Small);
+
+        let preset_labels: Vec<&str> = (0..8)
+            .map(|i| trigger_preset_label(st.lang, TriggerPreset::from_index(i)))
+            .collect();
+        set_combo_items(st.cmb_test_l2, &preset_labels, 4); // Bow Tension Snap
+        set_combo_items(st.cmb_test_r2, &preset_labels, 3); // Weapon Break
+
+        // Card T2: Sound & HD Haptics Test (`x=16..644, y=430..514`)
+        st.hdr_test_sound = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_test_sound, SS_LEFT, 28, 438, 400, 17, 0, FontKind::Section);
+        st.btn_test_chime = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_chime, BS_PUSHBUTTON | WS_TABSTOP, 28, 461, 145, 28, ID_TEST_BTN_CHIME, FontKind::Small);
+        st.btn_test_haptics = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_haptics, BS_PUSHBUTTON | WS_TABSTOP, 181, 461, 145, 28, ID_TEST_BTN_HAPTICS, FontKind::Small);
+        st.btn_test_footsteps = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_footsteps, BS_PUSHBUTTON | WS_TABSTOP, 334, 461, 145, 28, ID_TEST_BTN_FOOTSTEPS, FontKind::Small);
+        st.btn_test_rumble = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_rumble, BS_PUSHBUTTON | WS_TABSTOP, 487, 461, 145, 28, ID_TEST_BTN_RUMBLE, FontKind::Small);
+        st.lbl_test_opus_tip = create_ctrl(st, hwnd, h_inst, "STATIC", tr.tip_test_opus, SS_LEFT, 28, 493, 604, 16, 0, FontKind::Small);
+
+        for c in [st.cmb_test_l2, st.cmb_test_r2] {
+            apply_dark_theme(c, "DarkMode_CFD");
+        }
+        for b in [
+            st.btn_test_apply_trig,
+            st.btn_test_clear_trig,
+            st.btn_test_chime,
+            st.btn_test_haptics,
+            st.btn_test_footsteps,
+            st.btn_test_rumble,
+        ] {
+            apply_dark_theme(b, "DarkMode_Explorer");
+        }
+
+        st.test_ctrls.extend_from_slice(&[
+            st.pad_canvas,
+            st.hdr_test_trig,
+            st.lbl_test_l2,
+            st.cmb_test_l2,
+            st.lbl_test_r2,
+            st.cmb_test_r2,
+            st.btn_test_apply_trig,
+            st.btn_test_clear_trig,
+            st.hdr_test_sound,
+            st.btn_test_chime,
+            st.btn_test_haptics,
+            st.btn_test_footsteps,
+            st.btn_test_rumble,
+            st.lbl_test_opus_tip,
+        ]);
+
+        // --- Shared Footer Strip (`y = 524..568`) ---
+        st.lbl_footer_status = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 16, 535, 548, 18, 0, FontKind::Small);
+        st.btn_quit = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_quit, BS_PUSHBUTTON | WS_TABSTOP, 572, 530, 72, 26, ID_BTN_QUIT, FontKind::Small);
+        apply_dark_theme(st.btn_quit, "DarkMode_Explorer");
+
+        // Tag control roles for crisp Dark-Mode painting in WM_CTLCOLORSTATIC/BTN
+        st.section_labels.extend_from_slice(&[
+            st.hdr_conn,
+            st.hdr_drivers,
+            st.hdr_metrics,
+            st.hdr_bt,
+            st.hdr_grp_system,
+            st.hdr_grp_triggers,
+            st.hdr_grp_audio,
+            st.hdr_grp_latency,
+            st.hdr_test_trig,
+            st.hdr_test_sound,
+        ]);
+        st.muted_labels.extend_from_slice(&[
+            st.lbl_audio_jack,
+            st.lbl_vusb_state,
+            st.lbl_stream_state,
+            st.lbl_steam_tip,
+            st.lbl_pkts_row,
+            st.lbl_bt_stats,
+            st.lbl_quad_tip,
+            st.lbl_test_opus_tip,
+            st.lbl_footer_status,
+        ]);
+        st.card_static_ctrls.extend_from_slice(&[
+            st.hdr_conn,
+            st.lbl_conn_badge,
+            st.lbl_pad_model,
+            st.lbl_audio_jack,
+            st.lbl_vusb_state,
+            st.lbl_stream_state,
+            st.lbl_hidhide_state,
+            st.hdr_drivers,
+            st.lbl_drivers_row,
+            st.lbl_opus_row,
+            st.lbl_steam_tip,
+            st.hdr_metrics,
+            st.lbl_poll_row,
+            st.lbl_tx_row,
+            st.lbl_pkts_row,
+            st.hdr_bt,
+            st.lbl_bt_grade,
+            st.lbl_bt_adapter,
+            st.lbl_bt_stats,
+            st.lbl_bt_advice,
+            st.hdr_grp_system,
+            st.lbl_lang,
+            st.hdr_grp_triggers,
+            st.lbl_idle_off,
+            st.lbl_trig_cap,
+            st.lbl_lightbar,
+            st.lbl_led_bright,
+            st.hdr_grp_audio,
+            st.lbl_gain,
+            st.lbl_quad_tip,
+            st.hdr_grp_latency,
+            st.lbl_bt_buf,
+            st.lbl_max_lat,
+            st.hdr_test_trig,
+            st.lbl_test_l2,
+            st.lbl_test_r2,
+            st.hdr_test_sound,
+            st.lbl_test_opus_tip,
+        ]);
+        st.card_bg_ctrls.extend_from_slice(&[
+            st.chk_enabled,
+            st.chk_auto_attach,
+            st.chk_synth_mac,
+            st.chk_hidhide,
+            st.chk_keepalive,
+            st.chk_startup,
+            st.chk_min_tray,
+            st.chk_auto_updates,
+            st.chk_speaker,
+            st.chk_mute_silent,
+            st.chk_mic_duplex,
+            st.chk_double_0x39,
+            st.chk_footstep_boost,
+            st.sld_haptics,
+            st.chk_weak_bt,
+        ]);
+
+        load_settings_into_controls(st);
+        set_active_tab(hwnd, st, 0);
+    }
+
+    unsafe fn set_active_tab(hwnd: Hwnd, st: &mut UiState, tab: u8) {
         st.active_tab = tab;
+        for &c in &st.main_ctrls {
+            ShowWindow(c, if tab == 0 { SW_SHOWNORMAL } else { SW_HIDE });
+        }
         for &c in &st.settings_ctrls {
-            ShowWindow(c, if tab == 0 { SW_SHOW } else { SW_HIDE });
+            ShowWindow(c, if tab == 1 { SW_SHOWNORMAL } else { SW_HIDE });
         }
         for &c in &st.test_ctrls {
-            ShowWindow(c, if tab == 1 { SW_SHOW } else { SW_HIDE });
+            ShowWindow(c, if tab == 2 { SW_SHOWNORMAL } else { SW_HIDE });
         }
-        if tab == 1 {
-            let inp = st.mgr.live_input();
-            let conn = st.mgr.snapshot().bt_connected;
-            update_pad_canvas(st.pad_canvas, inp, conn);
+
+        if tab == 2 && IsWindowVisible(hwnd) != 0 {
             SetTimer(hwnd, TIMER_CANVAS_ID, 33, null());
+            update_pad_canvas(
+                st.pad_canvas,
+                st.mgr.live_input(),
+                st.mgr.is_bt_connected(),
+                st.lang,
+            );
         } else {
             KillTimer(hwnd, TIMER_CANVAS_ID);
         }
         InvalidateRect(hwnd, null(), 1);
     }
 
-    unsafe fn refresh_live_status(st: &UiState) {
-        let snap = st.mgr.snapshot();
+    unsafe fn load_settings_into_controls(st: &mut UiState) {
+        let s = st.mgr.settings();
+        st.lang = Lang::from_code(&s.language);
+        set_check(st.chk_enabled, s.bridge_enabled);
+        set_check(st.chk_auto_attach, s.auto_attach_usbip);
+        set_check(st.chk_synth_mac, s.synthetic_mac);
+        set_check(st.chk_hidhide, s.hidhide_cloak_bt);
+        set_check(st.chk_keepalive, s.keepalive_enabled);
+        set_check(st.chk_startup, s.start_with_windows);
+        set_check(st.chk_min_tray, s.minimize_to_tray);
+        set_check(st.chk_auto_updates, s.auto_check_updates);
+        set_check(st.chk_speaker, s.speaker_enabled);
+        set_check(st.chk_mute_silent, s.mute_amp_when_silent);
+        set_check(st.chk_mic_duplex, s.mic_duplex_enabled);
+        set_check(st.chk_double_0x39, s.double_frame_0x39);
+        set_check(st.chk_footstep_boost, s.footstep_boost);
+        set_check(st.chk_weak_bt, s.weak_bt_mode);
 
-        let bat_str = match snap.battery_percent {
-            Some(p) if snap.charging => format!("{}% (Charging)", p),
-            Some(p) => format!("{}%", p),
-            None => "—".to_string(),
-        };
-        let audio_jack = if snap.headphones_plugged {
-            "3.5mm Headphones"
+        let pct = (s.haptics_gain * 100.0).round().clamp(10.0, 200.0) as i32;
+        SendMessageW(st.sld_haptics, TBM_SETPOS, 1, pct as isize);
+        let gain_lbl = format!("{}: {}%", strings(st.lang).lbl_haptics_gain, pct);
+        st.set_text(st.lbl_gain, &gain_lbl);
+
+        populate_settings_combos(st, &s);
+    }
+
+    unsafe fn sync_controls_to_settings(hwnd: Hwnd, st: &mut UiState, save_now: bool) {
+        let prev = st.mgr.settings();
+        let mut s = prev.clone();
+
+        let new_lang = if get_combo(st.cmb_lang) == 1 {
+            Lang::Ru
         } else {
-            "Built-in Speaker"
+            Lang::En
         };
-        let ctrl_line = if snap.bt_connected {
-            format!(
-                "Controller: {}  [{}]  |  Battery: {}  |  {}",
-                snap.product_name, snap.bt_mac, bat_str, audio_jack
-            )
-        } else if snap.wired_usb_detected {
-            "Controller: Wired USB DualSense detected (Bridge stands by for Bluetooth)".to_string()
-        } else {
-            "Controller: Waiting for Bluetooth DualSense...".to_string()
-        };
+        let lang_changed = new_lang != st.lang;
+        s.language = new_lang.code().to_string();
 
-        let hap_str = if snap.haptics_active {
-            format!("ON ({}%)", snap.haptics_peak_pct)
-        } else {
-            "Idle".to_string()
-        };
-        let usb_line = format!(
-            "Virtual USB: {}  |  4ch Audio: {}  |  Haptics: {}  |  Speaker: {}",
-            if snap.virtual_usb_attached {
-                "Attached (Wired Mode)"
-            } else {
-                "Waiting for usbip-win2"
-            },
-            if snap.audio_streaming { "ACTIVE" } else { "Idle" },
-            hap_str,
-            if snap.speaker_active { "ON" } else { "Idle" }
-        );
+        s.bridge_enabled = get_check(st.chk_enabled);
+        s.auto_attach_usbip = get_check(st.chk_auto_attach);
+        s.synthetic_mac = get_check(st.chk_synth_mac);
+        s.hidhide_cloak_bt = get_check(st.chk_hidhide);
+        s.keepalive_enabled = get_check(st.chk_keepalive);
+        s.start_with_windows = get_check(st.chk_startup);
+        s.minimize_to_tray = get_check(st.chk_min_tray);
+        s.auto_check_updates = get_check(st.chk_auto_updates);
+        s.speaker_enabled = get_check(st.chk_speaker);
+        s.mute_amp_when_silent = get_check(st.chk_mute_silent);
+        s.mic_duplex_enabled = get_check(st.chk_mic_duplex);
+        s.double_frame_0x39 = get_check(st.chk_double_0x39);
+        s.footstep_boost = get_check(st.chk_footstep_boost);
+        s.weak_bt_mode = get_check(st.chk_weak_bt);
 
-        let stats_line = format!(
-            "In {}  |  Out {}  |  BT Aud {}  |  Max {:.1}ms  |  Trig L:{:#04X} R:{:#04X} Cap:{}",
-            snap.input_reports,
-            snap.output_reports,
-            snap.bt_audio_packets,
-            snap.max_write_ms,
-            snap.last_game_l2_mode,
-            snap.last_game_r2_mode,
-            snap.last_game_trig_cap,
-        );
+        let pct = (SendMessageW(st.sld_haptics, TBM_GETPOS, 0, 0) as i32).clamp(10, 200);
+        s.haptics_gain = (pct as f32) / 100.0;
+        let gain_lbl = format!("{}: {}%", strings(new_lang).lbl_haptics_gain, pct);
+        st.set_text(st.lbl_gain, &gain_lbl);
 
-        let hidhide_str = if snap.deps.hidhide_cli.is_none() {
-            "Not Installed"
-        } else if snap.bt_connected && snap.hidhide_cloaked {
-            "Cloaked (OK)"
-        } else if snap.bt_connected {
-            "NOT CLOAKED (click Cloak BT!)"
-        } else {
-            "Installed"
-        };
-        let deps_line = format!(
-            "Drivers: usbip {}  |  HidHide: {}  |  opus.dll {}",
-            if snap.deps.usbip_exe.is_some() { "OK" } else { "MISSING" },
-            hidhide_str,
-            if snap.deps.opus_loaded { "Loaded" } else { "Missing" }
-        );
-
-        let status_line = format!("Status: {}", snap.last_status_message);
-
-        SetWindowTextW(st.lbl_ctrl, wide(&ctrl_line).as_ptr());
-        SetWindowTextW(st.lbl_usb, wide(&usb_line).as_ptr());
-        SetWindowTextW(st.lbl_stats, wide(&stats_line).as_ptr());
-        SetWindowTextW(st.lbl_deps, wide(&deps_line).as_ptr());
-        SetWindowTextW(st.lbl_status, wide(&status_line).as_ptr());
-
-        let missing_any = snap.deps.usbip_exe.is_none() || snap.deps.hidhide_cli.is_none();
-        EnableWindow(st.btn_install_deps, if missing_any { 1 } else { 0 });
-        SetWindowTextW(
-            st.btn_install_deps,
-            wide(if missing_any { "Install Drivers" } else { "Drivers OK" }).as_ptr(),
-        );
-    }
-
-    fn spawn_driver_install(hwnd: Hwnd, mgr: Arc<BridgeManager>) {
-        let hwnd_raw = hwnd as usize;
-        std::thread::spawn(move || {
-            let res = mgr.install_missing_drivers();
-            let title = wide("DualSense Bridge — Driver Setup");
-            match res {
-                Ok(out) => {
-                    let body = wide(&out.message);
-                    let flags = MB_OK | if out.reboot_recommended { MB_ICONWARNING } else { MB_ICONINFORMATION };
-                    unsafe {
-                        MessageBoxW(hwnd_raw as Hwnd, body.as_ptr(), title.as_ptr(), flags);
-                    }
-                }
-                Err(e) => {
-                    let body = wide(&e);
-                    unsafe {
-                        MessageBoxW(hwnd_raw as Hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
-                    }
-                }
-            }
-        });
-    }
-
-    fn spawn_update_check(hwnd: Hwnd, mgr: Arc<BridgeManager>, silent_if_current: bool) {
-        if UPDATE_BUSY
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            if !silent_if_current {
-                mgr.push_log("Update check is already running...".into());
-            }
-            return;
-        }
-        let hwnd_raw = hwnd as usize;
-        std::thread::spawn(move || {
-            if !silent_if_current {
-                mgr.push_log(format!("Checking GitHub for updates (current v{APP_VERSION})..."));
-            }
-            let title = wide("DualSense Bridge — GitHub Updater");
-            match check_for_updates() {
-                Ok(UpdateCheckOutcome::UpdateAvailable { current, release }) => {
-                    mgr.push_log(format!(
-                        "Update available: v{} (current v{})",
-                        release.version, current
-                    ));
-                    let notes_preview: String = release
-                        .notes
-                        .lines()
-                        .take(6)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let action_line = if release.installer_url.is_some() {
-                        "Download and run the in-place Windows updater now?"
-                    } else {
-                        "Open the GitHub release page to download it now?"
-                    };
-                    let msg = if notes_preview.trim().is_empty() {
-                        format!(
-                            "A new version of DualSense Bridge is available!\n\n\
-                             Current version: v{current}\n\
-                             Latest version:  v{}\n\n\
-                             {action_line}",
-                            release.version
-                        )
-                    } else {
-                        format!(
-                            "A new version of DualSense Bridge is available!\n\n\
-                             Current version: v{current}\n\
-                             Latest version:  v{}\n\n\
-                             Release notes:\n{notes_preview}\n\n\
-                             {action_line}",
-                            release.version
-                        )
-                    };
-                    let w_msg = wide(&msg);
-                    let choice = unsafe {
-                        MessageBoxW(
-                            hwnd_raw as Hwnd,
-                            w_msg.as_ptr(),
-                            title.as_ptr(),
-                            MB_YESNO | MB_ICONINFORMATION,
-                        )
-                    };
-                    if choice == IDYES {
-                        if release.installer_url.is_some() {
-                            mgr.push_log(format!("Downloading DualSenseBridge v{}...", release.version));
-                            let last_pct = std::sync::atomic::AtomicU64::new(0);
-                            let mgr_prog = Arc::clone(&mgr);
-                            let ver_lbl = release.version.clone();
-                            match download_and_launch_installer(&release, move |dl, total| {
-                                let step = if total > 0 { (dl * 20) / total } else { dl / (2 * 1024 * 1024) };
-                                if step > last_pct.load(Ordering::Relaxed) {
-                                    last_pct.store(step, Ordering::Relaxed);
-                                    let dl_mb = dl as f64 / (1024.0 * 1024.0);
-                                    if total > 0 {
-                                        let tot_mb = total as f64 / (1024.0 * 1024.0);
-                                        mgr_prog.push_log(format!(
-                                            "Downloading v{ver_lbl}: {dl_mb:.1} / {tot_mb:.1} MB..."
-                                        ));
-                                    } else {
-                                        mgr_prog.push_log(format!(
-                                            "Downloading v{ver_lbl}: {dl_mb:.1} MB..."
-                                        ));
-                                    }
-                                }
-                            }) {
-                                Ok(_) => {
-                                    mgr.push_log(format!(
-                                        "Updater v{} launched — closing app to apply update...",
-                                        release.version
-                                    ));
-                                    unsafe {
-                                        PostMessageW(hwnd_raw as Hwnd, WM_QUIT_FOR_UPDATE, 0, 0);
-                                    }
-                                }
-                                Err(e) => {
-                                    mgr.push_log(format!("Update failed: {e}"));
-                                    let w_err = wide(&format!("Update download failed:\n{e}"));
-                                    unsafe {
-                                        MessageBoxW(
-                                            hwnd_raw as Hwnd,
-                                            w_err.as_ptr(),
-                                            title.as_ptr(),
-                                            MB_OK | MB_ICONWARNING,
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            open_url_in_browser(&release.html_url);
-                        }
-                    }
-                }
-                Ok(UpdateCheckOutcome::UpToDate { current, latest }) => {
-                    mgr.push_log(format!("Up to date (v{current}, latest v{latest})"));
-                    if !silent_if_current {
-                        let w_msg = wide(&format!(
-                            "You are running the latest version of DualSense Bridge (v{current})."
-                        ));
-                        unsafe {
-                            MessageBoxW(
-                                hwnd_raw as Hwnd,
-                                w_msg.as_ptr(),
-                                title.as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
-                        }
-                    }
-                }
-                Ok(UpdateCheckOutcome::NoReleasesYet { current }) => {
-                    mgr.push_log(format!("Running v{current} (no newer GitHub release yet)"));
-                    if !silent_if_current {
-                        let w_msg = wide(&format!(
-                            "Running DualSense Bridge v{current}.\nNo newer GitHub release is published yet."
-                        ));
-                        unsafe {
-                            MessageBoxW(
-                                hwnd_raw as Hwnd,
-                                w_msg.as_ptr(),
-                                title.as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    if !silent_if_current {
-                        mgr.push_log(format!("Update check failed: {e}"));
-                        let w_err = wide(&format!("Could not check GitHub for updates:\n{e}"));
-                        unsafe {
-                            MessageBoxW(
-                                hwnd_raw as Hwnd,
-                                w_err.as_ptr(),
-                                title.as_ptr(),
-                                MB_OK | MB_ICONWARNING,
-                            );
-                        }
-                    }
-                }
-            }
-            UPDATE_BUSY.store(false, Ordering::SeqCst);
-        });
-    }
-
-    unsafe fn is_checked(hwnd: Hwnd, id: u16) -> bool {
-        let ctrl = GetDlgItem(hwnd, id as i32);
-        SendMessageW(ctrl, BM_GETCHECK, 0, 0) as usize == BST_CHECKED
-    }
-
-    unsafe fn combo_sel(hwnd: Hwnd, id: u16) -> isize {
-        let ctrl = GetDlgItem(hwnd, id as i32);
-        SendMessageW(ctrl, CB_GETCURSEL, 0, 0)
-    }
-
-    unsafe fn sync_controls_to_settings(hwnd: Hwnd, st: &mut UiState) {
-        if st.updating {
-            return;
-        }
-        let mut s = st.mgr.settings();
-        let prev_start_win = s.start_with_windows;
-
-        s.bridge_enabled = is_checked(hwnd, ID_CHK_ENABLE);
-        s.auto_attach_usbip = is_checked(hwnd, ID_CHK_AUTO_ATTACH);
-        s.synthetic_mac = is_checked(hwnd, ID_CHK_SYNTH_MAC);
-        s.hidhide_cloak_bt = is_checked(hwnd, ID_CHK_HIDHIDE);
-        s.keepalive_enabled = is_checked(hwnd, ID_CHK_KEEPALIVE);
-        s.start_with_windows = is_checked(hwnd, ID_CHK_START_WIN);
-        s.minimize_to_tray = is_checked(hwnd, ID_CHK_MIN_TRAY);
-        s.speaker_enabled = is_checked(hwnd, ID_CHK_SPEAKER);
-        s.mute_amp_when_silent = is_checked(hwnd, ID_CHK_MUTE_SILENT);
-        s.mic_duplex_enabled = is_checked(hwnd, ID_CHK_MIC_DUPLEX);
-        s.double_frame_0x39 = is_checked(hwnd, ID_CHK_DOUBLE_0X39);
-        s.footstep_boost = is_checked(hwnd, ID_CHK_FOOTSTEP_BOOST);
-
-        let pos = SendMessageW(st.sld_haptics, TBM_GETPOS, 0, 0).clamp(25, 300) as i32;
-        s.haptics_gain = (pos as f32) / 100.0;
-        SetWindowTextW(
-            st.lbl_gain,
-            wide(&format!("HD Haptics Gain: {}%", pos)).as_ptr(),
-        );
-
-        s.idle_power_off_minutes = match combo_sel(hwnd, ID_CMB_IDLE) {
+        s.idle_power_off_minutes = match get_combo(st.cmb_idle_off) {
             1 => 10,
             2 => 15,
             3 => 30,
+            4 => 60,
             _ => 0,
         };
-        s.trigger_power_cap = match combo_sel(hwnd, ID_CMB_TRIGGER_CAP) {
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            _ => 0,
-        };
-        s.lightbar_mode = match combo_sel(hwnd, ID_CMB_LIGHTBAR) {
+        let cap_idx = get_combo(st.cmb_trig_cap) as u8;
+        if !(cap_idx == 4 && prev.trigger_power_cap > 4) {
+            s.trigger_power_cap = cap_idx.min(4);
+        }
+        s.lightbar_mode = match get_combo(st.cmb_lightbar) {
             1 => LightbarMode::BatteryGradient,
-            2 => LightbarMode::StaticRgb(0, 80, 255),
-            3 => LightbarMode::StaticRgb(0, 210, 255),
-            4 => LightbarMode::StaticRgb(255, 160, 0),
-            5 => LightbarMode::StaticRgb(0, 0, 0),
+            2 => LightbarMode::StaticRgb(0, 140, 255),
+            3 => LightbarMode::StaticRgb(255, 165, 0),
+            4 => match prev.lightbar_mode {
+                LightbarMode::StaticRgb(r, g, b)
+                    if (r, g, b) != (0, 140, 255) && (r, g, b) != (255, 165, 0) =>
+                {
+                    LightbarMode::StaticRgb(r, g, b)
+                }
+                _ => LightbarMode::StaticRgb(235, 240, 255),
+            },
             _ => LightbarMode::GameNative,
         };
-        s.led_brightness = match combo_sel(hwnd, ID_CMB_LED_BRIGHT) {
-            1 => 1,
-            2 => 2,
-            _ => 0,
-        };
-        s.bt_buffer_length = match combo_sel(hwnd, ID_CMB_BT_BUF) {
+        s.led_brightness = (get_combo(st.cmb_led_bright) as u8).min(2);
+        s.bt_buffer_length = match get_combo(st.cmb_bt_buf) {
             0 => 32,
             1 => 36,
             2 => 48,
             3 => 64,
-            4 => 80,
-            _ => 36,
+            _ => 80,
         };
-        s.max_haptic_latency_ms = match combo_sel(hwnd, ID_CMB_MAX_LAT) {
-            0 => 40,
-            2 => 80,
-            3 => 100,
-            _ => 60,
+        s.max_haptic_latency_ms = match get_combo(st.cmb_max_lat) {
+            0 => 30,
+            1 => 48,
+            2 => 60,
+            3 => 85,
+            _ => 120,
         };
 
-        if s.start_with_windows != prev_start_win {
-            let _ = set_start_with_windows(s.start_with_windows);
+        if s.start_with_windows != prev.start_with_windows {
+            if let Err(e) = set_start_with_windows(s.start_with_windows) {
+                st.mgr.push_log(format!("Startup registry: {e}"));
+                s.start_with_windows = prev.start_with_windows;
+                set_check(st.chk_startup, s.start_with_windows);
+            }
         }
 
-        st.mgr.update_settings(s);
+        if save_now {
+            st.mgr.update_settings(s);
+        }
+        if lang_changed {
+            st.lang = new_lang;
+            apply_language(hwnd, st);
+        }
+    }
+
+    unsafe fn refresh_live_status(hwnd: Hwnd, st: &mut UiState) {
+        let snap = st.mgr.snapshot();
+        let tr = strings(st.lang);
+        let h = &snap.bt_health;
+
+        // Card 1: Connection & Controller
+        let (badge_txt, badge_col) = if snap.bt_connected {
+            let bat = snap.battery_percent.unwrap_or(0);
+            if snap.charging {
+                (format!("{} • {}% ({})", tr.status_connected, bat, tr.status_charging), RGB_OK)
+            } else {
+                (format!("{} • {}%", tr.status_connected, bat), RGB_OK)
+            }
+        } else if snap.wired_usb_detected {
+            (tr.status_wired_usb_detected.to_string(), RGB_WARN)
+        } else {
+            (tr.status_waiting_pad.to_string(), RGB_MUTED)
+        };
+        if st.conn_badge_color != badge_col {
+            st.conn_badge_color = badge_col;
+            InvalidateRect(st.lbl_conn_badge, null(), 1);
+        }
+        st.set_text(st.lbl_conn_badge, &badge_txt);
+
+        let model_txt = if snap.bt_connected {
+            format!("{}  ({})", snap.product_name, snap.bt_mac)
+        } else {
+            tr.status_waiting_pad.to_string()
+        };
+        st.set_text(st.lbl_pad_model, &model_txt);
+        st.set_text(
+            st.lbl_audio_jack,
+            if snap.headphones_plugged {
+                tr.jack_headphones
+            } else {
+                tr.jack_speaker
+            },
+        );
+        st.set_text(
+            st.lbl_vusb_state,
+            if snap.virtual_usb_attached {
+                tr.vusb_attached
+            } else {
+                tr.vusb_waiting
+            },
+        );
+        let stream_txt = if snap.haptics_active {
+            format!(
+                "{}  |  {} ({}%)",
+                if snap.audio_streaming { tr.stream_active } else { tr.stream_idle },
+                tr.haptics_on,
+                snap.haptics_peak_pct
+            )
+        } else {
+            format!(
+                "{}  |  {}",
+                if snap.audio_streaming { tr.stream_active } else { tr.stream_idle },
+                tr.haptics_idle
+            )
+        };
+        st.set_text(st.lbl_stream_state, &stream_txt);
+
+        let (hh_txt, hh_col) = if snap.deps.hidhide_cli.is_none() {
+            (tr.hidhide_not_installed.to_string(), RGB_MUTED)
+        } else if snap.hidhide_cloaked {
+            (tr.hidhide_cloaked_ok.to_string(), RGB_OK)
+        } else if snap.bt_connected {
+            (tr.hidhide_not_cloaked.to_string(), RGB_WARN)
+        } else {
+            (tr.hidhide_waiting.to_string(), RGB_MUTED)
+        };
+        if st.hidhide_color != hh_col {
+            st.hidhide_color = hh_col;
+            InvalidateRect(st.lbl_hidhide_state, null(), 1);
+        }
+        st.set_text(st.lbl_hidhide_state, &hh_txt);
+        let can_cloak = snap.bt_connected && snap.deps.hidhide_cli.is_some();
+        st.set_enabled(st.btn_cloak, can_cloak && !snap.hidhide_cloaked);
+        st.set_enabled(st.btn_uncloak, can_cloak && snap.hidhide_cloaked);
+
+        // Card 2 Left: Drivers & Runtime
+        let usbip_s = if snap.deps.usbip_exe.is_some() { "OK" } else { "MISSING" };
+        let hh_s = if snap.deps.hidhide_cli.is_some() { "OK" } else { "—" };
+        st.set_text(
+            st.lbl_drivers_row,
+            &format!("usbip-win2: {usbip_s}   |   HidHide: {hh_s}"),
+        );
+        st.set_text(
+            st.lbl_opus_row,
+            if snap.deps.opus_loaded {
+                tr.opus_loaded
+            } else {
+                tr.opus_missing
+            },
+        );
+        let needs_drivers = snap.deps.usbip_exe.is_none() || snap.deps.hidhide_cli.is_none();
+        st.set_enabled(st.btn_install_deps, needs_drivers);
+        st.set_text(
+            st.btn_install_deps,
+            if needs_drivers {
+                tr.btn_install_drivers
+            } else {
+                tr.btn_drivers_ok
+            },
+        );
+
+        // Card 2 Right: Live Latency & Link Metrics
+        let poll_txt = if snap.bt_connected {
+            if st.lang == Lang::Ru {
+                format!(
+                    "Опрос: {:.0} Гц   |   Джиттер: {:.1} мс",
+                    h.input_hz, h.input_jitter_ms
+                )
+            } else {
+                format!(
+                    "Polling: {:.0} Hz   |   Jitter: {:.1} ms",
+                    h.input_hz, h.input_jitter_ms
+                )
+            }
+        } else if st.lang == Lang::Ru {
+            "Опрос: — Гц   |   Джиттер: — мс".to_string()
+        } else {
+            "Polling: — Hz   |   Jitter: — ms".to_string()
+        };
+        st.set_text(st.lbl_poll_row, &poll_txt);
+
+        let tx_txt = if st.lang == Lang::Ru {
+            format!(
+                "BT TX: {:.1} мс средн.  /  {:.1} мс пик",
+                h.avg_write_ms, h.peak_write_ms
+            )
+        } else {
+            format!(
+                "BT TX: {:.1} ms avg  /  {:.1} ms peak",
+                h.avg_write_ms, h.peak_write_ms
+            )
+        };
+        st.set_text(st.lbl_tx_row, &tx_txt);
+        st.set_text(
+            st.lbl_pkts_row,
+            &format!(
+                "In {} • Out {} • Aud {} • L2:0x{:02X} R2:0x{:02X}",
+                snap.input_reports,
+                snap.output_reports,
+                snap.bt_audio_packets,
+                snap.last_game_l2_mode,
+                snap.last_game_r2_mode
+            ),
+        );
+
+        // Card 3: Bluetooth Adapter & Link Health Checker
+        let weak_bt_active = st.mgr.settings().weak_bt_mode;
+        let grade_txt = bt_grade_badge(st.lang, h.grade);
+        let grade_col = match h.grade {
+            BtHealthGrade::Optimal => RGB_OK,
+            BtHealthGrade::Good => RGB_ACCENT,
+            BtHealthGrade::Moderate => RGB_WARN,
+            BtHealthGrade::Weak | BtHealthGrade::Unknown => RGB_ERR,
+        };
+        if st.bt_grade_color != grade_col {
+            st.bt_grade_color = grade_col;
+            InvalidateRect(st.lbl_bt_grade, null(), 1);
+        }
+        st.set_text(st.lbl_bt_grade, grade_txt);
+
+        let adapter_txt = if h.radio.found {
+            let mut line = format!("{}  •  {}", h.radio.name, h.radio.bt_spec_label());
+            if h.radio.co_connected_audio > 0 {
+                let tag = if st.lang == Lang::Ru {
+                    format!("  •  +{} BT-аудио!", h.radio.co_connected_audio)
+                } else {
+                    format!("  •  +{} BT Audio!", h.radio.co_connected_audio)
+                };
+                line.push_str(&tag);
+            }
+            line
+        } else if st.lang == Lang::Ru {
+            "Активный Bluetooth-радиомодуль не обнаружен".to_string()
+        } else {
+            "No active Windows Bluetooth radio detected".to_string()
+        };
+        st.set_text(st.lbl_bt_adapter, &adapter_txt);
+
+        let bt_stats_txt = if st.lang == Lang::Ru {
+            format!(
+                "Спайки >15мс (10с): {}  •  Затыки (30с): {}  •  Дропы: {}",
+                h.write_spikes_10s, h.audio_stalls_30s, h.audio_drops
+            )
+        } else {
+            format!(
+                "Spikes >15ms (10s): {}  •  Stalls (30s): {}  •  Drops: {}",
+                h.write_spikes_10s, h.audio_stalls_30s, h.audio_drops
+            )
+        };
+        st.set_text(st.lbl_bt_stats, &bt_stats_txt);
+
+        let advice = bt_diagnosis_tip(st.lang, h.issue, weak_bt_active);
+        let advice_col = match h.grade {
+            BtHealthGrade::Weak | BtHealthGrade::Unknown => RGB_WARN,
+            BtHealthGrade::Moderate => RGB_TEXT,
+            _ => RGB_MUTED,
+        };
+        if st.bt_advice_color != advice_col {
+            st.bt_advice_color = advice_col;
+            InvalidateRect(st.lbl_bt_advice, null(), 1);
+        }
+        st.set_text(st.lbl_bt_advice, advice);
+
+        st.set_text(
+            st.btn_optimize_bt,
+            if weak_bt_active {
+                tr.btn_restore_low_lat
+            } else {
+                tr.btn_optimize_weak_bt
+            },
+        );
+        st.set_enabled(st.btn_power_off, snap.bt_connected);
+
+        // Footer & Tray tooltip
+        st.set_text(st.lbl_footer_status, &snap.last_status_message);
+
+        let tip = if snap.bt_connected {
+            format!(
+                "DualSense Bridge v{APP_VERSION} — {} ({}%)",
+                snap.product_name,
+                snap.battery_percent.unwrap_or(0)
+            )
+        } else {
+            format!("DualSense Bridge v{APP_VERSION} — {}", tr.status_waiting_pad)
+        };
+        update_tray_tooltip(hwnd, st, &tip);
+    }
+
+    unsafe fn spawn_driver_install(hwnd: Hwnd, st: &mut UiState) {
+        let tr = strings(st.lang);
+        st.set_enabled(st.btn_install_deps, false);
+        st.set_text(st.btn_install_deps, tr.btn_installing);
+        let mgr = Arc::clone(&st.mgr);
+        let alive = Arc::clone(&st.alive);
+        let inbox = Arc::clone(&st.inbox);
+        let hwnd_raw = hwnd as usize;
+        std::thread::Builder::new()
+            .name("ds-win-install-deps".into())
+            .spawn(move || {
+                let res = mgr.install_missing_drivers();
+                if alive.load(Ordering::Acquire) {
+                    if let Ok(mut b) = inbox.lock() {
+                        b.driver_res = Some(res);
+                    }
+                    PostMessageW(hwnd_raw as Hwnd, WM_APP_DRIVER_DONE, 0, 0);
+                }
+            })
+            .ok();
+    }
+
+    unsafe fn spawn_update_check(hwnd: Hwnd, st: &mut UiState, silent: bool) {
+        if UPDATE_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        if !silent {
+            let tr = strings(st.lang);
+            st.set_enabled(st.btn_check_update, false);
+            st.set_text(st.btn_check_update, tr.btn_checking_updates);
+        }
+        let mgr = Arc::clone(&st.mgr);
+        let alive = Arc::clone(&st.alive);
+        let inbox = Arc::clone(&st.inbox);
+        let hwnd_raw = hwnd as usize;
+
+        std::thread::Builder::new()
+            .name("ds-win-updater".into())
+            .spawn(move || {
+                if silent {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if !alive.load(Ordering::Acquire) {
+                        UPDATE_BUSY.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                let res = check_for_updates();
+                if !alive.load(Ordering::Acquire) {
+                    UPDATE_BUSY.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if let Ok(UpdateCheckOutcome::UpdateAvailable { ref release, .. }) = res {
+                    mgr.push_log(format!(
+                        "Update available: {} (current v{APP_VERSION})",
+                        release.tag_name
+                    ));
+                }
+                if let Ok(mut b) = inbox.lock() {
+                    b.update_check = Some((silent, res));
+                }
+                PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
+            })
+            .ok();
+    }
+
+    unsafe fn start_update_download(hwnd: Hwnd, st: &mut UiState, release: ReleaseInfo) {
+        let mgr = Arc::clone(&st.mgr);
+        let alive = Arc::clone(&st.alive);
+        let inbox = Arc::clone(&st.inbox);
+        let hwnd_raw = hwnd as usize;
+        st.set_enabled(st.btn_check_update, false);
+        st.set_text(st.btn_check_update, "0%");
+
+        std::thread::Builder::new()
+            .name("ds-win-update-dl".into())
+            .spawn(move || {
+                let alive_p = Arc::clone(&alive);
+                let inbox_p = Arc::clone(&inbox);
+                let res = download_and_launch_installer(&release, |dl, total| {
+                    if !alive_p.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let txt = if total > 0 {
+                        let pct = ((dl * 100) / total).min(100);
+                        format!("Downloading v{}... {}%", release.version, pct)
+                    } else {
+                        format!("Downloading v{}... {:.1} MB", release.version, dl as f64 / (1024.0 * 1024.0))
+                    };
+                    if let Ok(mut b) = inbox_p.lock() {
+                        b.update_progress = Some(txt);
+                    }
+                    PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
+                });
+                UPDATE_BUSY.store(false, Ordering::SeqCst);
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        mgr.push_log(format!("Launched installer for {} — closing to update.", release.tag_name));
+                        PostMessageW(hwnd_raw as Hwnd, WM_QUIT_FOR_UPDATE, 0, 0);
+                    }
+                    Err(e) => {
+                        if let Ok(mut b) = inbox.lock() {
+                            b.update_dl = Some(Err(e));
+                        }
+                        PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_DL_DONE, 0, 0);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    unsafe fn handle_update_check_done(hwnd: Hwnd, st: &mut UiState) {
+        let item = st.inbox.lock().ok().and_then(|mut b| b.update_check.take());
+        let Some((silent, res)) = item else {
+            UPDATE_BUSY.store(false, Ordering::SeqCst);
+            return;
+        };
+        let tr = strings(st.lang);
+        let visible = IsWindowVisible(hwnd) != 0;
+
+        match res {
+            Ok(UpdateCheckOutcome::UpdateAvailable { current, release }) => {
+                if silent && !visible {
+                    // Never pop a modal owned by an invisible window — notify cleanly via tray balloon!
+                    let title = format!("DualSense Bridge {} available", release.tag_name);
+                    let body = if st.lang == Lang::Ru {
+                        "Откройте приложение и нажмите «Проверить обнову»."
+                    } else {
+                        "Open DualSense Bridge and click Check Updates to install."
+                    };
+                    show_tray_balloon(hwnd, st, &title, body);
+                    UPDATE_BUSY.store(false, Ordering::SeqCst);
+                    st.set_enabled(st.btn_check_update, true);
+                    st.set_text(st.btn_check_update, tr.btn_check_updates);
+                    return;
+                }
+                let size_mb = if release.installer_size > 0 {
+                    format!(" ({:.1} MB)", release.installer_size as f64 / (1024.0 * 1024.0))
+                } else {
+                    String::new()
+                };
+                let prompt = format!(
+                    "v{current}  ->  {}{size_mb}\n\n{}",
+                    release.tag_name, tr.dlg_update_avail_fmt
+                );
+                let ans = MessageBoxW(
+                    hwnd,
+                    wide(&prompt).as_ptr(),
+                    wide(tr.dlg_update_title).as_ptr(),
+                    MB_YESNO | MB_ICONINFORMATION,
+                );
+                if ans == IDYES {
+                    if release.installer_url.is_some() {
+                        start_update_download(hwnd, st, release);
+                        return;
+                    } else {
+                        open_url_in_browser(&release.html_url);
+                    }
+                }
+            }
+            Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                if !silent {
+                    let msg = format!("{} (v{current}).", tr.dlg_up_to_date);
+                    MessageBoxW(
+                        hwnd,
+                        wide(&msg).as_ptr(),
+                        wide(tr.dlg_update_title).as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
+            Ok(UpdateCheckOutcome::NoReleasesYet { .. }) => {
+                if !silent {
+                    MessageBoxW(
+                        hwnd,
+                        wide(tr.dlg_no_releases).as_ptr(),
+                        wide(tr.dlg_update_title).as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
+            Err(e) => {
+                if !silent {
+                    let msg = format!("{}\n\n{e}", tr.dlg_update_fail_prefix);
+                    MessageBoxW(
+                        hwnd,
+                        wide(&msg).as_ptr(),
+                        wide(tr.dlg_update_title).as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
+        }
+
+        UPDATE_BUSY.store(false, Ordering::SeqCst);
+        st.set_enabled(st.btn_check_update, true);
+        st.set_text(st.btn_check_update, tr.btn_check_updates);
+    }
+
+    unsafe fn paint_background(hwnd: Hwnd, hdc: Hdc, st: &UiState) {
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        GetClientRect(hwnd, &mut rc);
+        FillRect(hdc, &rc, st.br_bg);
+
+        let dpi = st.dpi;
+        let sx = |v: i32| scale_px(v, dpi);
+
+        // Top & Footer hairline dividers
+        let pen_div = CreatePen(PS_SOLID, 1, RGB_CARD_BORDER);
+        let old_p = SelectObject(hdc, pen_div);
+        MoveToEx(hdc, sx(16), sx(43), null_mut());
+        LineTo(hdc, sx(644), sx(43));
+        MoveToEx(hdc, sx(16), sx(522), null_mut());
+        LineTo(hdc, sx(644), sx(522));
+
+        // Active tab blue underline indicator
+        let (tx1, tx2) = match st.active_tab {
+            0 => (344, 440),
+            1 => (446, 542),
+            _ => (548, 644),
+        };
+        let br_acc = CreateSolidBrush(RGB_ACCENT);
+        let tab_bar = Rect {
+            left: sx(tx1),
+            top: sx(39),
+            right: sx(tx2),
+            bottom: sx(42),
+        };
+        FillRect(hdc, &tab_bar, br_acc);
+        DeleteObject(br_acc);
+
+        // Tab-specific rounded Dark-Mode cards
+        let old_br = SelectObject(hdc, st.br_card);
+        let cards: &[(i32, i32, i32, i32)] = match st.active_tab {
+            0 => &[
+                (16, 52, 644, 158),  // Connection & Controller
+                (16, 168, 324, 258), // Drivers & Runtime
+                (336, 168, 644, 258), // Live Latency & Link
+                (16, 268, 644, 452), // Bluetooth Adapter & Link Health
+            ],
+            1 => &[
+                (16, 52, 324, 298),  // Bridge & System
+                (16, 308, 324, 514), // Triggers, Power & Lightbar
+                (336, 52, 644, 308), // Audio & HD Haptics
+                (336, 318, 644, 514), // Latency & Bluetooth
+            ],
+            _ => &[
+                (16, 346, 644, 420), // Adaptive Triggers Test
+                (16, 430, 644, 514), // Sound & HD Haptics Test
+            ],
+        };
+        let rad = sx(10);
+        for &(x1, y1, x2, y2) in cards {
+            RoundRect(hdc, sx(x1), sx(y1), sx(x2), sx(y2), rad, rad);
+        }
+
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen_div);
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1544,189 +2462,321 @@ mod imp {
         lparam: Lparam,
     ) -> Lresult {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UiState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                st.tray_added = false;
+                let _ = add_tray_icon(hwnd, st);
+                return 0;
+            }
+        }
 
         match msg {
-            WM_CREATE => {
-                // Dark titlebar on Windows 10/11
-                let dark: i32 = 1;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark as *const i32 as *const c_void,
-                    size_of::<i32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
-                    &dark as *const i32 as *const c_void,
-                    size_of::<i32>() as u32,
-                );
-                0
-            }
             WM_ERASEBKGND => {
-                if let Some(st) = ptr.as_ref() {
-                    let hdc = wparam as Hdc;
-                    let mut rc = Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    GetClientRect(hwnd, &mut rc);
-                    FillRect(hdc, &rc, st.bg_brush);
-
-                    let card = Rect {
-                        left: 18,
-                        top: 58,
-                        right: rc.right - 18,
-                        bottom: 168,
-                    };
-                    FillRect(hdc, &card, st.card_brush);
-
-                    // Subtle divider + PlayStation-blue active underline below active tab
-                    let tab_line = Rect {
-                        left: 18,
-                        top: 207,
-                        right: rc.right - 18,
-                        bottom: 208,
-                    };
-                    FillRect(hdc, &tab_line, st.card_brush);
-                    let active_bar = if st.active_tab == 0 {
-                        Rect { left: 20, top: 204, right: 156, bottom: 208 }
-                    } else {
-                        Rect { left: 162, top: 204, right: 310, bottom: 208 }
-                    };
-                    FillRect(hdc, &active_bar, st.accent_brush);
+                if !ptr.is_null() {
+                    paint_background(hwnd, wparam as Hdc, &*ptr);
                     return 1;
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                0
+            }
+            WM_DPICHANGED => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let new_dpi = (wparam & 0xFFFF) as u32;
+                    st.set_dpi(new_dpi);
+                    let suggested = lparam as *const Rect;
+                    if !suggested.is_null() {
+                        let r = *suggested;
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    InvalidateRect(hwnd, null(), 1);
+                }
+                0
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                if let Some(st) = ptr.as_ref() {
+                if !ptr.is_null() {
+                    let st = &*ptr;
                     let hdc = wparam as Hdc;
                     let ctrl = lparam as Hwnd;
                     SetBkMode(hdc, TRANSPARENT);
-                    let in_card = st.card_labels.contains(&ctrl);
-                    if st.accent_labels.contains(&ctrl) {
-                        SetTextColor(hdc, RGB_ACCENT);
+
+                    let color = if ctrl == st.lbl_app_title {
+                        RGB_ACCENT
+                    } else if ctrl == st.lbl_conn_badge {
+                        st.conn_badge_color
+                    } else if ctrl == st.lbl_hidhide_state {
+                        st.hidhide_color
+                    } else if ctrl == st.lbl_bt_grade {
+                        st.bt_grade_color
+                    } else if ctrl == st.lbl_bt_advice {
+                        st.bt_advice_color
+                    } else if st.section_labels.contains(&ctrl) {
+                        RGB_ACCENT
                     } else if st.muted_labels.contains(&ctrl) {
-                        SetTextColor(hdc, RGB_MUTED);
+                        RGB_MUTED
                     } else {
-                        SetTextColor(hdc, RGB_TEXT);
-                    }
-                    if in_card {
+                        RGB_TEXT
+                    };
+                    SetTextColor(hdc, color);
+
+                    let on_card =
+                        st.card_static_ctrls.contains(&ctrl) || st.card_bg_ctrls.contains(&ctrl);
+                    if on_card {
                         SetBkColor(hdc, RGB_CARD);
-                        return st.card_brush as Lresult;
-                    } else {
-                        SetBkColor(hdc, RGB_BG);
-                        return st.bg_brush as Lresult;
+                        return st.br_card as Lresult;
                     }
+                    SetBkColor(hdc, RGB_BG);
+                    return st.br_bg as Lresult;
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                0
+            }
+            WM_CTLCOLORLISTBOX => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    let hdc = wparam as Hdc;
+                    SetTextColor(hdc, RGB_TEXT);
+                    SetBkColor(hdc, RGB_CTRL_BG);
+                    return st.br_ctrl as Lresult;
+                }
+                0
             }
             WM_TIMER => {
-                if let Some(st) = ptr.as_mut() {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
                     if wparam == TIMER_REFRESH_ID {
-                        if !st.tray_added {
-                            st.tray_added = add_tray_icon(hwnd, st);
+                        if IsWindowVisible(hwnd) != 0 {
+                            refresh_live_status(hwnd, st);
                         }
-                        refresh_live_status(st);
-                    } else if wparam == TIMER_CANVAS_ID && st.active_tab == 1 {
-                        let inp = st.mgr.live_input();
-                        let conn = st.mgr.snapshot().bt_connected;
-                        update_pad_canvas(st.pad_canvas, inp, conn);
+                    } else if wparam == TIMER_CANVAS_ID && st.active_tab == 2 {
+                        // Lock-free connected check + lightweight live_input read (ZERO LoadLibrary!)
+                        update_pad_canvas(
+                            st.pad_canvas,
+                            st.mgr.live_input(),
+                            st.mgr.is_bt_connected(),
+                            st.lang,
+                        );
+                    } else if wparam == TIMER_TRAY_RETRY_ID {
+                        if st.tray_added || add_tray_icon(hwnd, st) {
+                            KillTimer(hwnd, TIMER_TRAY_RETRY_ID);
+                        }
                     }
                 }
                 0
             }
             WM_HSCROLL => {
-                if let Some(st) = ptr.as_mut() {
-                    if (lparam as Hwnd) == st.sld_haptics {
-                        sync_controls_to_settings(hwnd, st);
-                    }
+                if !ptr.is_null() && (lparam as Hwnd) == (*ptr).sld_haptics {
+                    let st = &mut *ptr;
+                    let code = (wparam & 0xFFFF) as u16;
+                    let commit = code == TB_ENDTRACK || code == TB_THUMBPOSITION;
+                    sync_controls_to_settings(hwnd, st, commit);
                 }
                 0
             }
             WM_COMMAND => {
-                let id = (wparam & 0xFFFF) as u16;
-                let code = ((wparam >> 16) & 0xFFFF) as u16;
-                if let Some(st) = ptr.as_mut() {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let id = (wparam & 0xFFFF) as u16;
+                    let code = ((wparam >> 16) & 0xFFFF) as u16;
                     match id {
-                        ID_CHK_ENABLE..=ID_CHK_FOOTSTEP_BOOST if code == BN_CLICKED => {
-                            sync_controls_to_settings(hwnd, st);
+                        ID_TAB_MAIN if code == BN_CLICKED => set_active_tab(hwnd, st, 0),
+                        ID_TAB_SETTINGS if code == BN_CLICKED => set_active_tab(hwnd, st, 1),
+                        ID_TAB_TEST if code == BN_CLICKED => set_active_tab(hwnd, st, 2),
+
+                        // Main tab actions
+                        ID_BTN_CLOAK if code == BN_CLICKED => {
+                            if st.mgr.apply_hidhide_cloak().is_err() {
+                                let _ = st.mgr.cloak_bt_elevated();
+                            }
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_CMB_IDLE..=ID_CMB_MAX_LAT if code == CBN_SELCHANGE => {
-                            sync_controls_to_settings(hwnd, st);
+                        ID_BTN_UNCLOAK if code == BN_CLICKED => {
+                            let _ = st.mgr.uncloak_hidhide();
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_TAB_SETTINGS => {
-                            switch_tab(hwnd, st, 0);
+                        ID_BTN_INSTALL_DEPS if code == BN_CLICKED => {
+                            spawn_driver_install(hwnd, st);
                         }
-                        ID_TAB_TEST => {
-                            switch_tab(hwnd, st, 1);
+                        ID_BTN_OPTIMIZE_BT if code == BN_CLICKED => {
+                            if st.mgr.settings().weak_bt_mode {
+                                let _ = st.mgr.apply_low_latency_preset();
+                            } else {
+                                let _ = st.mgr.apply_weak_bt_optimization();
+                            }
+                            load_settings_into_controls(st);
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_TEST_BTN_APPLY_TRIG => {
-                            let l2 = TriggerPreset::from_index(combo_sel(hwnd, ID_TEST_CMB_L2).max(0) as usize);
-                            let r2 = TriggerPreset::from_index(combo_sel(hwnd, ID_TEST_CMB_R2).max(0) as usize);
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                let _ = mgr.test_apply_triggers(l2, r2);
-                            });
+                        ID_BTN_RECHECK_BT if code == BN_CLICKED => {
+                            let _ = st.mgr.recheck_bluetooth_adapter();
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_TEST_BTN_RESET_TRIG => {
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                let _ = mgr.test_apply_triggers(TriggerPreset::Off, TriggerPreset::Off);
-                            });
+                        ID_BTN_POWER_OFF if code == BN_CLICKED => {
+                            let _ = st.mgr.power_off_controller();
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_TEST_BTN_SPEAKER => {
-                            let _ = st.mgr.test_play_sound(TestSoundKind::SpeakerChime);
+                        ID_BTN_CHECK_UPDATE if code == BN_CLICKED => {
+                            spawn_update_check(hwnd, st, false);
                         }
-                        ID_TEST_BTN_HAPTICS => {
-                            let _ = st.mgr.test_play_sound(TestSoundKind::HapticsSweep);
+                        ID_BTN_REATTACH if code == BN_CLICKED => {
+                            let _ = st.mgr.reattach_usbip();
+                            refresh_live_status(hwnd, st);
                         }
-                        ID_TEST_BTN_FOOTSTEP => {
-                            let _ = st.mgr.test_play_sound(TestSoundKind::FootstepRain);
+                        ID_BTN_TRAY if code == BN_CLICKED => {
+                            hide_to_tray(hwnd, st);
                         }
-                        ID_TEST_BTN_RUMBLE => {
-                            let _ = st.mgr.test_play_sound(TestSoundKind::ClassicRumble);
-                        }
-                        ID_BTN_INSTALL_DEPS | ID_TRAY_INSTALL_DEPS => {
-                            spawn_driver_install(hwnd, Arc::clone(&st.mgr));
-                        }
-                        ID_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
-                            spawn_update_check(hwnd, Arc::clone(&st.mgr), false);
-                        }
-                        ID_BTN_REATTACH | ID_TRAY_REATTACH => {
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                let _ = mgr.reattach_usbip();
-                            });
-                        }
-                        ID_BTN_CLOAK => {
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                if mgr.apply_hidhide_cloak().is_err() {
-                                    let _ = mgr.cloak_bt_elevated();
-                                }
-                            });
-                        }
-                        ID_BTN_UNCLOAK => {
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                let _ = mgr.uncloak_hidhide();
-                            });
-                        }
-                        ID_BTN_POWEROFF | ID_TRAY_POWEROFF => {
-                            let mgr = Arc::clone(&st.mgr);
-                            std::thread::spawn(move || {
-                                let _ = mgr.power_off_controller();
-                            });
-                        }
-                        ID_TRAY_OPEN => {
-                            restore_and_focus_window(hwnd, Some(st));
-                        }
-                        ID_BTN_QUIT | ID_TRAY_QUIT => {
+                        ID_BTN_QUIT if code == BN_CLICKED => {
+                            remove_tray_icon(hwnd, st);
                             DestroyWindow(hwnd);
+                        }
+
+                        // Settings checkboxes & combos
+                        ID_CHK_ENABLED
+                        | ID_CHK_AUTO_ATTACH
+                        | ID_CHK_SYNTH_MAC
+                        | ID_CHK_HIDHIDE
+                        | ID_CHK_KEEPALIVE
+                        | ID_CHK_STARTUP
+                        | ID_CHK_MIN_TRAY
+                        | ID_CHK_AUTO_UPDATES
+                        | ID_CHK_SPEAKER
+                        | ID_CHK_MUTE_SILENT
+                        | ID_CHK_MIC_DUPLEX
+                        | ID_CHK_DOUBLE_0X39
+                        | ID_CHK_FOOTSTEP_BOOST
+                        | ID_CHK_WEAK_BT
+                            if code == BN_CLICKED =>
+                        {
+                            sync_controls_to_settings(hwnd, st, true);
+                        }
+                        ID_CMB_LANG
+                        | ID_CMB_IDLE_OFF
+                        | ID_CMB_TRIG_CAP
+                        | ID_CMB_LIGHTBAR
+                        | ID_CMB_LED_BRIGHT
+                        | ID_CMB_BT_BUF
+                        | ID_CMB_MAX_LAT
+                            if code == CBN_SELCHANGE =>
+                        {
+                            sync_controls_to_settings(hwnd, st, true);
+                        }
+                        ID_BTN_RESET if code == BN_CLICKED => {
+                            let mut def = BridgeSettings::default();
+                            def.language = st.lang.code().to_string();
+                            st.mgr.update_settings(def);
+                            load_settings_into_controls(st);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_BTN_LOW_LAT if code == BN_CLICKED => {
+                            let _ = st.mgr.apply_low_latency_preset();
+                            load_settings_into_controls(st);
+                            refresh_live_status(hwnd, st);
+                        }
+
+                        // Test tab actions
+                        ID_TEST_BTN_APPLY_TRIG if code == BN_CLICKED => {
+                            let l2 = TriggerPreset::from_index(get_combo(st.cmb_test_l2));
+                            let r2 = TriggerPreset::from_index(get_combo(st.cmb_test_r2));
+                            let _ = st.mgr.test_apply_triggers(l2, r2);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_TEST_BTN_CLEAR_TRIG if code == BN_CLICKED => {
+                            SendMessageW(st.cmb_test_l2, CB_SETCURSEL, 0, 0);
+                            SendMessageW(st.cmb_test_r2, CB_SETCURSEL, 0, 0);
+                            let _ = st.mgr.test_apply_triggers(TriggerPreset::Off, TriggerPreset::Off);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_TEST_BTN_CHIME if code == BN_CLICKED => {
+                            let _ = st.mgr.test_play_sound(TestSoundKind::SpeakerChime);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_TEST_BTN_HAPTICS if code == BN_CLICKED => {
+                            let _ = st.mgr.test_play_sound(TestSoundKind::HapticsSweep);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_TEST_BTN_FOOTSTEPS if code == BN_CLICKED => {
+                            let _ = st.mgr.test_play_sound(TestSoundKind::FootstepRain);
+                            refresh_live_status(hwnd, st);
+                        }
+                        ID_TEST_BTN_RUMBLE if code == BN_CLICKED => {
+                            let _ = st.mgr.test_play_sound(TestSoundKind::ClassicRumble);
+                            refresh_live_status(hwnd, st);
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_APP_DRIVER_DONE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let res = st.inbox.lock().ok().and_then(|mut b| b.driver_res.take());
+                    refresh_live_status(hwnd, st);
+                    if let Some(r) = res {
+                        match r {
+                            Ok(out) => {
+                                let title = wide("DualSense Bridge — Drivers");
+                                let body = wide(&out.message);
+                                MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                            }
+                            Err(e) => {
+                                let title = wide("DualSense Bridge — Drivers");
+                                let body = wide(&e);
+                                MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                    }
+                }
+                0
+            }
+            WM_APP_UPDATE_CHECK_DONE => {
+                if !ptr.is_null() {
+                    handle_update_check_done(hwnd, &mut *ptr);
+                }
+                0
+            }
+            WM_APP_UPDATE_PROGRESS => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if let Some(txt) = st.inbox.lock().ok().and_then(|mut b| b.update_progress.take()) {
+                        st.set_text(st.lbl_footer_status, &txt);
+                    }
+                }
+                0
+            }
+            WM_APP_UPDATE_DL_DONE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let tr = strings(st.lang);
+                    st.set_enabled(st.btn_check_update, true);
+                    st.set_text(st.btn_check_update, tr.btn_check_updates);
+                    if let Some(Err(e)) = st.inbox.lock().ok().and_then(|mut b| b.update_dl.take()) {
+                        MessageBoxW(
+                            hwnd,
+                            wide(&e).as_ptr(),
+                            wide(tr.dlg_update_title).as_ptr(),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
+                0
+            }
+            WM_TRAYICON => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let ev = (lparam as u32) & 0xFFFF;
+                    match ev {
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
+                            show_main_window(hwnd, st);
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            show_tray_menu(hwnd, st);
                         }
                         _ => {}
                     }
@@ -1734,40 +2784,26 @@ mod imp {
                 0
             }
             WM_SHOW_EXISTING => {
-                restore_and_focus_window(hwnd, ptr.as_ref());
-                0
-            }
-            WM_QUIT_FOR_UPDATE => {
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_TRAYICON => {
-                let ev = (lparam & 0xFFFF) as u32;
-                match ev {
-                    WM_LBUTTONDBLCLK | WM_LBUTTONUP | NIN_SELECT => {
-                        restore_and_focus_window(hwnd, ptr.as_ref());
-                    }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        show_tray_menu(hwnd);
-                    }
-                    _ => {}
+                if !ptr.is_null() {
+                    show_main_window(hwnd, &mut *ptr);
                 }
                 0
             }
+            WM_QUIT_FOR_UPDATE => {
+                if !ptr.is_null() {
+                    remove_tray_icon(hwnd, &mut *ptr);
+                }
+                DestroyWindow(hwnd);
+                0
+            }
             WM_CLOSE => {
-                if let Some(st) = ptr.as_mut() {
-                    if !st.tray_added {
-                        st.tray_added = add_tray_icon(hwnd, st);
-                    }
-                    if st.tray_added && st.mgr.settings().minimize_to_tray {
-                        KillTimer(hwnd, TIMER_CANVAS_ID);
-                        ShowWindow(hwnd, SW_HIDE);
-                        if !st.tray_balloon_shown {
-                            st.tray_balloon_shown = true;
-                            show_tray_minimized_balloon(hwnd);
-                        }
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if st.mgr.settings().minimize_to_tray {
+                        hide_to_tray(hwnd, st);
                         return 0;
                     }
+                    remove_tray_icon(hwnd, st);
                 }
                 DestroyWindow(hwnd);
                 0
@@ -1775,32 +2811,23 @@ mod imp {
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_REFRESH_ID);
                 KillTimer(hwnd, TIMER_CANVAS_ID);
-                if let Some(st) = ptr.as_mut() {
-                    if st.tray_added {
-                        remove_tray_icon(hwnd);
-                        st.tray_added = false;
-                    }
+                KillTimer(hwnd, TIMER_TRAY_RETRY_ID);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    remove_tray_icon(hwnd, st);
+                    st.alive.store(false, Ordering::SeqCst);
                 }
-                let _ = GetDlgCtrlID(hwnd); // keep helper linked cleanly
                 PostQuitMessage(0);
                 0
             }
-            _ => {
-                if let Some(st) = ptr.as_mut() {
-                    if st.wm_taskbar_created != 0 && msg == st.wm_taskbar_created {
-                        st.tray_added = add_tray_icon(hwnd, st);
-                        return 0;
-                    }
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
     pub fn focus_existing_window() {
         unsafe {
-            let class_name = wide("DualSenseBridgeWinSettingsWnd");
-            let existing = FindWindowW(class_name.as_ptr(), null());
+            let cls = wide("DualSenseBridgeWin32SettingsWnd");
+            let existing = FindWindowW(cls.as_ptr(), null());
             if !existing.is_null() {
                 PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
             }
@@ -1811,19 +2838,18 @@ mod imp {
         unsafe {
             let icc = InitCommonControlsEx {
                 dw_size: size_of::<InitCommonControlsEx>() as u32,
-                dw_icc: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
+                dw_icc: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
             };
             InitCommonControlsEx(&icc);
 
             let h_inst = GetModuleHandleW(null());
-            let class_name = wide("DualSenseBridgeWinSettingsWnd");
-            let title = wide(&format!("DualSense Bridge v{APP_VERSION} — Windows Settings"));
+            let cls_name = wide("DualSenseBridgeWin32SettingsWnd");
 
-            let state = Box::new(UiState::new(mgr, h_inst));
-            let bg_brush = state.bg_brush;
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let big_cx = GetSystemMetrics(SM_CXICON).max(32);
+            let big_cy = GetSystemMetrics(SM_CYICON).max(32);
 
-            let app_icon = load_app_icon(h_inst);
-            let (small_icon, small_owned) = load_small_icon(h_inst);
             let wc = WndClassExW {
                 cb_size: size_of::<WndClassExW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -1831,130 +2857,118 @@ mod imp {
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: h_inst,
-                h_icon: app_icon,
-                h_cursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbr_background: bg_brush,
+                h_icon: LoadImageW(
+                    h_inst,
+                    IDI_APP_ICON as *const u16,
+                    IMAGE_ICON,
+                    big_cx,
+                    big_cy,
+                    LR_DEFAULTCOLOR,
+                ),
+                h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
+                hbr_background: null_mut(),
                 lpsz_menu_name: null(),
-                lpsz_class_name: class_name.as_ptr(),
-                h_icon_sm: small_icon,
+                lpsz_class_name: cls_name.as_ptr(),
+                h_icon_sm: LoadImageW(
+                    h_inst,
+                    IDI_APP_ICON as *const u16,
+                    IMAGE_ICON,
+                    sm_cx,
+                    sm_cy,
+                    LR_DEFAULTCOLOR,
+                ),
             };
             RegisterClassExW(&wc);
 
-            let win_w = 656;
-            let win_h = 742;
-            let sx = GetSystemMetrics(SM_CXSCREEN);
-            let sy = GetSystemMetrics(SM_CYSCREEN);
-            let x = ((sx - win_w) / 2).max(40);
-            let y = ((sy - win_h) / 2).max(40);
-
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            let (init_w, init_h) = calc_outer_window_size(style, 96);
+            let title = wide(&format!("DualSense Bridge v{APP_VERSION}"));
             let hwnd = CreateWindowExW(
                 0,
-                class_name.as_ptr(),
+                cls_name.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                x,
-                y,
-                win_w,
-                win_h,
+                style,
+                140,
+                80,
+                init_w,
+                init_h,
                 null_mut(),
                 null_mut(),
                 h_inst,
                 null_mut(),
             );
-
             if hwnd.is_null() {
-                if small_owned && !small_icon.is_null() {
-                    DestroyIcon(small_icon);
-                }
                 return;
             }
 
+            let dpi = query_dpi_for_window(hwnd);
+            let (outer_w, outer_h) = calc_outer_window_size(style, dpi);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                outer_w,
+                outer_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | 0x0002, // SWP_NOMOVE
+            );
+
+            // Windows 11 Immersive Dark Titlebar
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const i32 as *const c_void,
+                size_of::<i32>() as u32,
+            );
+            let cap_col: u32 = RGB_BG;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &cap_col as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+
+            let state = Box::new(UiState::new(Arc::clone(&mgr), h_inst, dpi));
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-            {
-                let st = &mut *state_ptr;
-                st.tray_icon = small_icon;
-                st.tray_icon_owned = small_owned;
-
-                // Allow Explorer & non-elevated second instances to deliver tray clicks and restore messages
-                // even if DualSenseBridge was ever launched elevated (UIPI bypass for our own tray/restore msgs).
-                let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAYICON, MSGFLT_ALLOW, null_mut());
-                let _ = ChangeWindowMessageFilterEx(hwnd, WM_SHOW_EXISTING, MSGFLT_ALLOW, null_mut());
-                if st.wm_taskbar_created != 0 {
-                    let _ = ChangeWindowMessageFilterEx(
-                        hwnd,
-                        st.wm_taskbar_created,
-                        MSGFLT_ALLOW,
-                        null_mut(),
-                    );
-                }
-
-                st.updating = true;
-                populate_controls(hwnd, st);
-                st.updating = false;
-                st.tray_added = add_tray_icon(hwnd, st);
-                refresh_live_status(st);
+            // Allow tray & single-instance wakeup messages across UIPI
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAYICON, MSGFLT_ALLOW, null_mut());
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_SHOW_EXISTING, MSGFLT_ALLOW, null_mut());
+            let tcm = (*state_ptr).taskbar_created_msg;
+            if tcm != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, tcm, MSGFLT_ALLOW, null_mut());
             }
 
-            SetTimer(hwnd, TIMER_REFRESH_ID, 500, null());
-
-            // Silent background update check on launch (only prompts if a newer GitHub release exists)
-            {
-                let st = &*state_ptr;
-                if st.mgr.settings().auto_check_updates {
-                    let mgr_upd = Arc::clone(&st.mgr);
-                    let hwnd_raw = hwnd as usize;
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(3));
-                        spawn_update_check(hwnd_raw as Hwnd, mgr_upd, true);
-                    });
-                }
+            build_controls(hwnd, h_inst, &mut *state_ptr);
+            if !add_tray_icon(hwnd, &mut *state_ptr) {
+                SetTimer(hwnd, TIMER_TRAY_RETRY_ID, 2000, null());
             }
+            refresh_live_status(hwnd, &mut *state_ptr);
 
-            if !start_minimized {
-                ShowWindow(hwnd, SW_SHOW);
+            if start_minimized {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                ShowWindow(hwnd, SW_SHOWNORMAL);
                 UpdateWindow(hwnd);
+                SetTimer(hwnd, TIMER_REFRESH_ID, 500, null());
+            }
 
-                // First-run convenience: offer one-click auto-install if usbip-win2 or HidHide is missing
-                let st = &*state_ptr;
-                let deps = st.mgr.snapshot().deps;
-                let mut missing = Vec::new();
-                if deps.usbip_exe.is_none() {
-                    missing.push("usbip-win2 (required for Virtual USB DualSense)");
-                }
-                if deps.hidhide_cli.is_none() {
-                    missing.push("HidHide (recommended so games & Steam see only 1 controller)");
-                }
-                if !missing.is_empty() {
-                    let prompt = format!(
-                        "Missing Windows driver(s):\n  • {}\n\n\
-                         Download and install them automatically now?\n\
-                         (Requires Administrator UAC approval; a reboot may be required afterward.)",
-                        missing.join("\n  • ")
-                    );
-                    let w_prompt = wide(&prompt);
-                    let w_cap = wide("DualSense Bridge — Auto-Install Drivers");
-                    if MessageBoxW(
-                        hwnd,
-                        w_prompt.as_ptr(),
-                        w_cap.as_ptr(),
-                        MB_YESNO | MB_ICONQUESTION,
-                    ) == IDYES
-                    {
-                        spawn_driver_install(hwnd, Arc::clone(&st.mgr));
-                    }
-                }
+            if mgr.settings().auto_check_updates {
+                spawn_update_check(hwnd, &mut *state_ptr, true);
             }
 
             let mut msg: Msg = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
 
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(state_ptr));
+            shutdown_gdiplus();
         }
     }
 }

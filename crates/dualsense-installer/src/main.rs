@@ -73,6 +73,7 @@ mod win_setup {
     const BM_SETCHECK: u32 = 0x00F1;
     const BST_CHECKED: usize = 1;
     const BST_UNCHECKED: usize = 0;
+    const BN_CLICKED: u16 = 0;
 
     const PBM_SETRANGE32: u32 = 0x0406;
     const PBM_SETPOS: u32 = 0x0402;
@@ -82,6 +83,9 @@ mod win_setup {
     const GWLP_USERDATA: i32 = -21;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const LOGPIXELSX: i32 = 88;
     const CS_HREDRAW: u32 = 0x0002;
     const CS_VREDRAW: u32 = 0x0001;
     const IDC_ARROW: *const u16 = 32512 as *const u16;
@@ -124,11 +128,12 @@ mod win_setup {
     const ID_BTN_LAUNCH: u16 = 203;
     const ID_BTN_REBOOT: u16 = 204;
 
-    const RGB_BG: u32 = 0x001B_1614;
-    const RGB_CARD: u32 = 0x0028_211D;
-    const RGB_TEXT: u32 = 0x00F5_F2EE;
-    const RGB_MUTED: u32 = 0x00B8_A696;
-    const RGB_ACCENT: u32 = 0x00FF_A245;
+    // Unified dark slate + DualSense blue palette (COLORREF = 0x00BBGGRR)
+    const RGB_BG: u32 = 0x0021_1B18;
+    const RGB_CARD: u32 = 0x002D_2521;
+    const RGB_TEXT: u32 = 0x00F8_F0EB;
+    const RGB_MUTED: u32 = 0x00B8_A294;
+    const RGB_ACCENT: u32 = 0x00FF_9E40;
 
     #[repr(C)]
     struct WndClassExW {
@@ -180,6 +185,7 @@ mod win_setup {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
+        fn GetProcAddress(hModule: Hinstance, lpProcName: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -201,6 +207,7 @@ mod win_setup {
         ) -> Hwnd;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn GetMessageW(lpMsg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn IsDialogMessageW(hDlg: Hwnd, lpMsg: *const Msg) -> i32;
         fn TranslateMessage(lpMsg: *const Msg) -> i32;
         fn DispatchMessageW(lpMsg: *const Msg) -> Lresult;
         fn PostQuitMessage(nExitCode: i32);
@@ -214,12 +221,24 @@ mod win_setup {
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn SetWindowTextW(hwnd: Hwnd, lpString: *const u16) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn AdjustWindowRectEx(lpRect: *mut Rect, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            hWndInsertAfter: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uFlags: u32,
+        ) -> i32;
         fn FillRect(hdc: Hdc, lprc: *const Rect, hbr: Hbrush) -> i32;
         fn SetWindowLongPtrW(hwnd: Hwnd, nIndex: i32, dwNewLong: isize) -> isize;
         fn GetWindowLongPtrW(hwnd: Hwnd, nIndex: i32) -> isize;
         fn GetDlgItem(hwnd: Hwnd, nIDDlgItem: i32) -> Hwnd;
         fn EnableWindow(hwnd: Hwnd, bEnable: i32) -> i32;
         fn MessageBoxW(hwnd: Hwnd, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+        fn GetDC(hwnd: Hwnd) -> Hdc;
+        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -229,6 +248,7 @@ mod win_setup {
         fn SetTextColor(hdc: Hdc, color: u32) -> u32;
         fn SetBkColor(hdc: Hdc, color: u32) -> u32;
         fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+        fn GetDeviceCaps(hdc: Hdc, index: i32) -> i32;
         fn CreateFontW(
             cHeight: i32,
             cWidth: i32,
@@ -295,23 +315,95 @@ mod win_setup {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn install_dir() -> PathBuf {
+    fn program_files_dir() -> PathBuf {
         if let Ok(pf) = std::env::var("ProgramFiles") {
-            return PathBuf::from(pf).join("DualSenseBridge");
+            if !pf.trim().is_empty() {
+                return PathBuf::from(pf);
+            }
         }
-        PathBuf::from(r"C:\Program Files\DualSenseBridge")
+        PathBuf::from(r"C:\Program Files")
+    }
+
+    fn install_dir() -> PathBuf {
+        program_files_dir().join("DualSenseBridge")
     }
 
     fn usbip_already_installed() -> bool {
-        Path::new(r"C:\Program Files\USBip\usbip.exe").is_file()
-            || Path::new(r"C:\Program Files\usbip-win2\usbip.exe").is_file()
+        let pf = program_files_dir();
+        pf.join("USBip").join("usbip.exe").is_file()
+            || pf.join("usbip-win2").join("usbip.exe").is_file()
+    }
+
+    fn find_hidhide_cli() -> Option<PathBuf> {
+        let base = program_files_dir()
+            .join("Nefarius Software Solutions")
+            .join("HidHide");
+        let candidates = [base.join("x64").join("HidHideCLI.exe"), base.join("HidHideCLI.exe")];
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     fn hidhide_already_installed() -> bool {
-        Path::new(r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe")
-            .is_file()
-            || Path::new(r"C:\Program Files\Nefarius Software Solutions\HidHide\HidHideCLI.exe")
-                .is_file()
+        find_hidhide_cli().is_some()
+    }
+
+    fn write_file_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match fs::write(path, data) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 9 {
+                        thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "write failed")))
+    }
+
+    fn sc(v: i32, dpi: i32) -> i32 {
+        (v * dpi + 48) / 96
+    }
+
+    unsafe fn query_window_dpi(hwnd: Hwnd) -> i32 {
+        let u32_name = wide("user32.dll");
+        let hmod = GetModuleHandleW(u32_name.as_ptr());
+        if !hmod.is_null() {
+            let p = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+            if !p.is_null() {
+                let f: unsafe extern "system" fn(Hwnd) -> u32 = std::mem::transmute(p);
+                let d = f(hwnd) as i32;
+                if d >= 72 {
+                    return d;
+                }
+            }
+        }
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            let d = GetDeviceCaps(hdc, LOGPIXELSX);
+            ReleaseDC(hwnd, hdc);
+            if d >= 72 {
+                return d;
+            }
+        }
+        96
+    }
+
+    unsafe fn adjust_rect_for_dpi(rect: &mut Rect, style: u32, ex_style: u32, dpi: i32) {
+        let u32_name = wide("user32.dll");
+        let hmod = GetModuleHandleW(u32_name.as_ptr());
+        if !hmod.is_null() {
+            let p = GetProcAddress(hmod, b"AdjustWindowRectExForDpi\0".as_ptr());
+            if !p.is_null() {
+                let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+                    std::mem::transmute(p);
+                if f(rect, style, 0, ex_style, dpi as u32) != 0 {
+                    return;
+                }
+            }
+        }
+        AdjustWindowRectEx(rect, style, 0, ex_style);
     }
 
     fn reg_set_sz(root: isize, subkey: &str, name: &str, value: &str) {
@@ -416,40 +508,67 @@ mod win_setup {
                 summary: format!("Failed to create {}: {e}", dir.display()),
             };
         }
-        if let Err(e) = fs::write(&app_exe, PAYLOAD_APP_EXE) {
+        if let Err(e) = write_file_with_retry(&app_exe, PAYLOAD_APP_EXE) {
             return InstallResult {
                 ok: false,
                 reboot_needed: false,
                 summary: format!("Failed to write DualSenseBridge.exe: {e}"),
             };
         }
-        if let Err(e) = fs::write(&opus_dll, PAYLOAD_OPUS_DLL) {
+        if let Err(e) = write_file_with_retry(&opus_dll, PAYLOAD_OPUS_DLL) {
             return InstallResult {
                 ok: false,
                 reboot_needed: false,
                 summary: format!("Failed to write opus.dll: {e}"),
             };
         }
-        let _ = fs::write(&deps_ps1, PAYLOAD_PS1);
+        let _ = write_file_with_retry(&deps_ps1, PAYLOAD_PS1);
 
-        // Write clean self-deleting PowerShell uninstaller
+        // Write clean self-elevating, HidHide-uncloaking, self-deleting PowerShell uninstaller
+        let exe_ps = app_exe.display().to_string().replace('\'', "''");
         let uninst_script = format!(
             r#"param([switch]$Quiet)
 $ErrorActionPreference = 'SilentlyContinue'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $PSCommandPath + '"'))
+    if ($Quiet) {{ $argList += '-Quiet' }}
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs
+    exit 0
+}}
 if (-not $Quiet) {{
     Add-Type -AssemblyName PresentationFramework
-    $r = [System.Windows.MessageBox]::Show('Uninstall DualSense Bridge?', 'DualSense Bridge Uninstall', 'YesNo', 'Question')
+    $r = [System.Windows.MessageBox]::Show('Uninstall DualSense Bridge? Any hidden Bluetooth DualSense controllers will be uncloaked automatically.', 'DualSense Bridge Uninstall', 'YesNo', 'Question')
     if ($r -ne 'Yes') {{ exit 0 }}
 }}
 taskkill /F /IM DualSenseBridge.exe | Out-Null
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 350
+$hhCandidates = @(
+    (Join-Path $env:ProgramFiles 'Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe'),
+    (Join-Path $env:ProgramFiles 'Nefarius Software Solutions\HidHide\HidHideCLI.exe')
+)
+$hhCli = $hhCandidates | Where-Object {{ Test-Path $_ }} | Select-Object -First 1
+if ($hhCli) {{
+    & $hhCli --dev-list | ForEach-Object {{
+        $id = $_.Trim().Trim('"')
+        if ($id -like '*VID&0002054C_PID&0CE6*' -or $id -like '*VID&0002054C_PID&0DF2*') {{
+            & $hhCli --dev-unhide $id | Out-Null
+        }}
+    }}
+    Get-PnpDevice -Class HIDClass | Where-Object {{
+        $_.InstanceId -like 'HID\{{00001124-*VID&0002054C_PID&0CE6*' -or
+        $_.InstanceId -like 'HID\{{00001124-*VID&0002054C_PID&0DF2*'
+    }} | ForEach-Object {{ & $hhCli --dev-unhide $_.InstanceId | Out-Null }}
+    & $hhCli --app-unreg '{exe}' | Out-Null
+}}
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DualSenseBridge' -ErrorAction SilentlyContinue
 Remove-Item -Force "$env:PUBLIC\Desktop\DualSense Bridge.lnk" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\DualSense Bridge" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DualSenseBridge' -ErrorAction SilentlyContinue
-Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul & rmdir /s /q "{}"' -WindowStyle Hidden
+Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul & rmdir /s /q "{dir}"' -WindowStyle Hidden
 "#,
-            dir.display()
+            exe = exe_ps,
+            dir = dir.display()
         );
         let _ = fs::write(&uninstall_ps1, uninst_script);
 
@@ -526,10 +645,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let _ = fs::remove_dir_all(&tmp_dir);
 
         // Pre-configure HidHide while elevated (registers DualSenseBridge.exe + cloaks paired BT DualSense!)
-        let hidhide_cli = PathBuf::from(
-            r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
-        );
-        if hidhide_cli.is_file() {
+        if let Some(hidhide_cli) = find_hidhide_cli() {
             report(86, "Configuring HidHide whitelist & BT DualSense cloaking...");
             let ps_cloak = format!(
                 "$ErrorActionPreference='SilentlyContinue'; \
@@ -628,6 +744,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
 
     struct UiState {
         h_inst: Hinstance,
+        dpi: i32,
         bg_brush: Hbrush,
         card_brush: Hbrush,
         font_title: Hfont,
@@ -648,28 +765,29 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     }
 
     impl UiState {
-        fn new(h_inst: Hinstance) -> Self {
+        fn new(h_inst: Hinstance, dpi: i32) -> Self {
             unsafe {
                 let face = wide("Segoe UI");
                 Self {
                     h_inst,
+                    dpi,
                     bg_brush: CreateSolidBrush(RGB_BG),
                     card_brush: CreateSolidBrush(RGB_CARD),
                     font_title: CreateFontW(
-                        -20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                        DEFAULT_PITCH, face.as_ptr(),
+                        -sc(20, dpi), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                        CLEARTYPE_QUALITY, DEFAULT_PITCH, face.as_ptr(),
                     ),
                     font_section: CreateFontW(
-                        -14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                        -sc(14, dpi), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                         CLEARTYPE_QUALITY, DEFAULT_PITCH, face.as_ptr(),
                     ),
                     font_body: CreateFontW(
-                        -13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                        DEFAULT_PITCH, face.as_ptr(),
+                        -sc(13, dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                        CLEARTYPE_QUALITY, DEFAULT_PITCH, face.as_ptr(),
                     ),
                     font_small: CreateFontW(
-                        -12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                        DEFAULT_PITCH, face.as_ptr(),
+                        -sc(12, dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                        CLEARTYPE_QUALITY, DEFAULT_PITCH, face.as_ptr(),
                     ),
                     lbl_progress: null_mut(),
                     progress_bar: null_mut(),
@@ -716,6 +834,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     unsafe fn make_label(
         parent: Hwnd,
         h_inst: Hinstance,
+        dpi: i32,
         text: &str,
         x: i32,
         y: i32,
@@ -730,10 +849,10 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             cls.as_ptr(),
             txt.as_ptr(),
             WS_CHILD | WS_VISIBLE | SS_LEFT,
-            x,
-            y,
-            w,
-            h,
+            sc(x, dpi),
+            sc(y, dpi),
+            sc(w, dpi),
+            sc(h, dpi),
             parent,
             null_mut(),
             h_inst,
@@ -746,6 +865,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     unsafe fn make_checkbox(
         parent: Hwnd,
         h_inst: Hinstance,
+        dpi: i32,
         id: u16,
         text: &str,
         x: i32,
@@ -762,10 +882,10 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             cls.as_ptr(),
             txt.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            x,
-            y,
-            w,
-            22,
+            sc(x, dpi),
+            sc(y, dpi),
+            sc(w, dpi),
+            sc(22, dpi),
             parent,
             id as usize as Hmenu,
             h_inst,
@@ -789,6 +909,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     unsafe fn make_button(
         parent: Hwnd,
         h_inst: Hinstance,
+        dpi: i32,
         id: u16,
         text: &str,
         x: i32,
@@ -813,10 +934,10 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             cls.as_ptr(),
             txt.as_ptr(),
             style,
-            x,
-            y,
-            w,
-            h,
+            sc(x, dpi),
+            sc(y, dpi),
+            sc(w, dpi),
+            sc(h, dpi),
             parent,
             id as usize as Hmenu,
             h_inst,
@@ -833,11 +954,13 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
 
     unsafe fn populate_ui(hwnd: Hwnd, st: &mut UiState) {
         let h_inst = st.h_inst;
+        let dpi = st.dpi;
 
         let title = make_label(
             hwnd,
             h_inst,
-            "DualSense Bridge  —  Windows Setup (v0.1.0)",
+            dpi,
+            &format!("DualSense Bridge  —  Windows Setup (v{})", env!("CARGO_PKG_VERSION")),
             22,
             14,
             500,
@@ -849,6 +972,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let sub = make_label(
             hwnd,
             h_inst,
+            dpi,
             "All-in-One Installer — Native USB DualSense Driver over Bluetooth for Windows",
             22,
             42,
@@ -864,6 +988,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let c1 = make_label(
             hwnd,
             h_inst,
+            dpi,
             &format!("Install Folder:  {}", install_dir().display()),
             32,
             74,
@@ -874,6 +999,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let c2 = make_label(
             hwnd,
             h_inst,
+            dpi,
             &format!(
                 "usbip-win2 Driver:  {}",
                 if usbip_ok {
@@ -891,6 +1017,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let c3 = make_label(
             hwnd,
             h_inst,
+            dpi,
             &format!(
                 "HidHide Driver:  {}",
                 if hh_ok {
@@ -908,6 +1035,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let c4 = make_label(
             hwnd,
             h_inst,
+            dpi,
             "64-bit opus.dll:  Bundled (Controller Speaker, 3.5mm Audio & Mic Ready)",
             32,
             134,
@@ -919,14 +1047,25 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         st.muted_labels.extend_from_slice(&[c2, c3, c4]);
 
         // Component checkboxes
-        let sec = make_label(hwnd, h_inst, "Components to Install", 22, 170, 300, 20, st.font_section);
+        let sec = make_label(
+            hwnd,
+            h_inst,
+            dpi,
+            "Components to Install",
+            22,
+            170,
+            300,
+            20,
+            st.font_section,
+        );
         st.accent_labels.push(sec);
 
         make_checkbox(
             hwnd,
             h_inst,
+            dpi,
             ID_CHK_CORE,
-            "DualSense Bridge App + 2D Hardware Test + 64-bit opus.dll (Required)",
+            "DualSense Bridge App + Hardware Test + 64-bit opus.dll (Required)",
             22,
             196,
             500,
@@ -937,6 +1076,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         make_checkbox(
             hwnd,
             h_inst,
+            dpi,
             ID_CHK_USBIP,
             "usbip-win2 Virtual USB Driver (Required for HD Haptics & Adaptive Triggers)",
             22,
@@ -949,6 +1089,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         make_checkbox(
             hwnd,
             h_inst,
+            dpi,
             ID_CHK_HIDHIDE,
             "Nefarius HidHide Driver (Recommended — prevents double controller in games)",
             22,
@@ -961,6 +1102,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         make_checkbox(
             hwnd,
             h_inst,
+            dpi,
             ID_CHK_SHORTCUTS,
             "Create Desktop & Start Menu Shortcuts",
             22,
@@ -973,6 +1115,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         make_checkbox(
             hwnd,
             h_inst,
+            dpi,
             ID_CHK_STARTUP,
             "Start DualSense Bridge automatically with Windows (Minimized to Tray)",
             22,
@@ -987,6 +1130,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         st.lbl_progress = make_label(
             hwnd,
             h_inst,
+            dpi,
             "Click 'Install Now' to set up everything automatically.",
             22,
             344,
@@ -1003,10 +1147,10 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             pb_cls.as_ptr(),
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-            22,
-            368,
-            498,
-            18,
+            sc(22, dpi),
+            sc(368, dpi),
+            sc(498, dpi),
+            sc(18, dpi),
             hwnd,
             null_mut(),
             h_inst,
@@ -1016,11 +1160,11 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         SendMessageW(st.progress_bar, PBM_SETPOS, 0, 0);
 
         // Buttons
-        st.btn_install = make_button(hwnd, h_inst, ID_BTN_INSTALL, "Install Now", 290, 400, 120, 32, st.font_section, true);
-        st.btn_cancel = make_button(hwnd, h_inst, ID_BTN_CANCEL, "Cancel", 418, 400, 102, 32, st.font_body, false);
+        st.btn_install = make_button(hwnd, h_inst, dpi, ID_BTN_INSTALL, "Install Now", 290, 400, 120, 32, st.font_section, true);
+        st.btn_cancel = make_button(hwnd, h_inst, dpi, ID_BTN_CANCEL, "Cancel", 418, 400, 102, 32, st.font_body, false);
 
-        st.btn_launch = make_button(hwnd, h_inst, ID_BTN_LAUNCH, "Launch App", 156, 400, 122, 32, st.font_body, false);
-        st.btn_reboot = make_button(hwnd, h_inst, ID_BTN_REBOOT, "Reboot Now", 286, 400, 124, 32, st.font_section, true);
+        st.btn_launch = make_button(hwnd, h_inst, dpi, ID_BTN_LAUNCH, "Launch App", 156, 400, 122, 32, st.font_body, false);
+        st.btn_reboot = make_button(hwnd, h_inst, dpi, ID_BTN_REBOOT, "Reboot Now", 286, 400, 124, 32, st.font_section, true);
         ShowWindow(st.btn_launch, SW_HIDE);
         ShowWindow(st.btn_reboot, SW_HIDE);
     }
@@ -1056,7 +1200,12 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                     let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
                     GetClientRect(hwnd, &mut rc);
                     FillRect(hdc, &rc, st.bg_brush);
-                    let card = Rect { left: 20, top: 66, right: rc.right - 20, bottom: 158 };
+                    let card = Rect {
+                        left: sc(20, st.dpi),
+                        top: sc(66, st.dpi),
+                        right: rc.right - sc(20, st.dpi),
+                        bottom: sc(158, st.dpi),
+                    };
                     FillRect(hdc, &card, st.card_brush);
                     return 1;
                 }
@@ -1111,6 +1260,9 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                         } else {
                             EnableWindow(st.btn_install, 1);
                             EnableWindow(st.btn_cancel, 1);
+                            for cid in [ID_CHK_USBIP, ID_CHK_HIDHIDE, ID_CHK_SHORTCUTS, ID_CHK_STARTUP] {
+                                EnableWindow(GetDlgItem(hwnd, cid as i32), 1);
+                            }
                             let cap = wide("DualSense Bridge Setup — Error");
                             let body = wide(&res.summary);
                             MessageBoxW(hwnd, body.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -1121,65 +1273,68 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             }
             WM_COMMAND => {
                 let id = (wparam & 0xFFFF) as u16;
-                if let Some(st) = ptr.as_mut() {
-                    match id {
-                        ID_BTN_INSTALL if !st.installing => {
-                            st.installing = true;
-                            EnableWindow(st.btn_install, 0);
-                            EnableWindow(st.btn_cancel, 0);
-                            for cid in [ID_CHK_USBIP, ID_CHK_HIDHIDE, ID_CHK_SHORTCUTS, ID_CHK_STARTUP] {
-                                EnableWindow(GetDlgItem(hwnd, cid as i32), 0);
-                            }
-                            let opts = InstallOptions {
-                                install_usbip: is_checked(hwnd, ID_CHK_USBIP),
-                                install_hidhide: is_checked(hwnd, ID_CHK_HIDHIDE),
-                                create_shortcuts: is_checked(hwnd, ID_CHK_SHORTCUTS),
-                                start_with_windows: is_checked(hwnd, ID_CHK_STARTUP),
-                            };
-                            let shared = Arc::clone(&st.shared);
-                            let hwnd_raw = hwnd as usize;
-                            thread::spawn(move || {
-                                let res = run_install(opts, |pct, msg| {
-                                    if let Ok(mut g) = shared.lock() {
-                                        g.percent = pct;
-                                        g.text = msg.to_string();
-                                    }
-                                    PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_PROGRESS, 0, 0);
-                                });
-                                if let Ok(mut g) = shared.lock() {
-                                    g.result = Some(res);
+                let code = ((wparam >> 16) & 0xFFFF) as u16;
+                if code == BN_CLICKED {
+                    if let Some(st) = ptr.as_mut() {
+                        match id {
+                            ID_BTN_INSTALL if !st.installing => {
+                                st.installing = true;
+                                EnableWindow(st.btn_install, 0);
+                                EnableWindow(st.btn_cancel, 0);
+                                for cid in [ID_CHK_USBIP, ID_CHK_HIDHIDE, ID_CHK_SHORTCUTS, ID_CHK_STARTUP] {
+                                    EnableWindow(GetDlgItem(hwnd, cid as i32), 0);
                                 }
-                                PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_DONE, 0, 0);
-                            });
-                        }
-                        ID_BTN_LAUNCH => {
-                            let exe = install_dir().join("DualSenseBridge.exe");
-                            // Launch via explorer.exe so the app starts de-elevated (normal user integrity)
-                            // for seamless Windows 11 system tray & taskbar integration.
-                            if Command::new("explorer.exe").arg(&exe).spawn().is_err() {
-                                let _ = Command::new(&exe).spawn();
+                                let opts = InstallOptions {
+                                    install_usbip: is_checked(hwnd, ID_CHK_USBIP),
+                                    install_hidhide: is_checked(hwnd, ID_CHK_HIDHIDE),
+                                    create_shortcuts: is_checked(hwnd, ID_CHK_SHORTCUTS),
+                                    start_with_windows: is_checked(hwnd, ID_CHK_STARTUP),
+                                };
+                                let shared = Arc::clone(&st.shared);
+                                let hwnd_raw = hwnd as usize;
+                                thread::spawn(move || {
+                                    let res = run_install(opts, |pct, msg| {
+                                        if let Ok(mut g) = shared.lock() {
+                                            g.percent = pct;
+                                            g.text = msg.to_string();
+                                        }
+                                        PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_PROGRESS, 0, 0);
+                                    });
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.result = Some(res);
+                                    }
+                                    PostMessageW(hwnd_raw as Hwnd, WM_INSTALL_DONE, 0, 0);
+                                });
                             }
-                            DestroyWindow(hwnd);
-                        }
-                        ID_BTN_REBOOT => {
-                            let cap = wide("Reboot Windows Now?");
-                            let txt = wide(
-                                "Save any open work before rebooting.\n\nReboot Windows now to activate usbip-win2 & HidHide?",
-                            );
-                            if MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
-                                let _ = Command::new("shutdown")
-                                    .args(["/r", "/t", "0"])
-                                    .creation_flags(CREATE_NO_WINDOW)
-                                    .spawn();
+                            ID_BTN_LAUNCH => {
+                                let exe = install_dir().join("DualSenseBridge.exe");
+                                // Launch via explorer.exe so the app starts de-elevated (normal user integrity)
+                                // for seamless Windows 11 system tray & taskbar integration.
+                                if Command::new("explorer.exe").arg(&exe).spawn().is_err() {
+                                    let _ = Command::new(&exe).spawn();
+                                }
                                 DestroyWindow(hwnd);
                             }
-                        }
-                        ID_BTN_CANCEL => {
-                            if !st.installing {
-                                DestroyWindow(hwnd);
+                            ID_BTN_REBOOT => {
+                                let cap = wide("Reboot Windows Now?");
+                                let txt = wide(
+                                    "Save any open work before rebooting.\n\nReboot Windows now to activate usbip-win2 & HidHide?",
+                                );
+                                if MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                                    let _ = Command::new("shutdown")
+                                        .args(["/r", "/t", "0"])
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .spawn();
+                                    DestroyWindow(hwnd);
+                                }
                             }
+                            ID_BTN_CANCEL => {
+                                if !st.installing {
+                                    DestroyWindow(hwnd);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 0
@@ -1194,6 +1349,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                 0
             }
             WM_DESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 0
             }
@@ -1233,8 +1389,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             let class_name = wide("DualSenseBridgeSetupWizard");
             let title = wide(&format!("DualSense Bridge Setup v{}", env!("CARGO_PKG_VERSION")));
 
-            let state = Box::new(UiState::new(h_inst));
-            let bg_brush = state.bg_brush;
+            let bg_brush = CreateSolidBrush(RGB_BG);
             let app_icon = load_app_icon(h_inst);
 
             let wc = WndClassExW {
@@ -1253,31 +1408,43 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             };
             RegisterClassExW(&wc);
 
-            let win_w = 556;
-            let win_h = 486;
-            let sx = GetSystemMetrics(SM_CXSCREEN);
-            let sy = GetSystemMetrics(SM_CYSCREEN);
-            let x = ((sx - win_w) / 2).max(40);
-            let y = ((sy - win_h) / 2).max(40);
-
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                x,
-                y,
-                win_w,
-                win_h,
+                style,
+                0,
+                0,
+                556,
+                486,
                 null_mut(),
                 null_mut(),
                 h_inst,
                 null_mut(),
             );
             if hwnd.is_null() {
+                DeleteObject(bg_brush);
                 return;
             }
 
+            let dpi = query_window_dpi(hwnd);
+            let mut wr = Rect {
+                left: 0,
+                top: 0,
+                right: sc(542, dpi),
+                bottom: sc(448, dpi),
+            };
+            adjust_rect_for_dpi(&mut wr, style, 0, dpi);
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            let sx = GetSystemMetrics(SM_CXSCREEN);
+            let sy = GetSystemMetrics(SM_CYSCREEN);
+            let x = ((sx - win_w) / 2).max(20);
+            let y = ((sy - win_h) / 2).max(20);
+            SetWindowPos(hwnd, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+            let state = Box::new(UiState::new(h_inst, dpi));
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             populate_ui(hwnd, &mut *state_ptr);
@@ -1286,12 +1453,14 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
 
             let mut msg: Msg = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
 
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(state_ptr));
+            DeleteObject(bg_brush);
         }
     }
 }

@@ -222,6 +222,7 @@ mod imp {
     const ID_BTN_REATTACH: u16 = 127;
     const ID_BTN_TRAY: u16 = 128;
     const ID_BTN_QUIT: u16 = 129;
+    const ID_BTN_CONFIG_AUDIO: u16 = 130;
 
     // Settings tab controls
     const ID_CMB_LANG: u16 = 200;
@@ -258,6 +259,7 @@ mod imp {
     const ID_TEST_BTN_HAPTICS: u16 = 306;
     const ID_TEST_BTN_FOOTSTEPS: u16 = 307;
     const ID_TEST_BTN_RUMBLE: u16 = 308;
+    const ID_TEST_BTN_LIGHTBAR: u16 = 310;
 
     // Tray menu IDs
     const ID_TRAY_SHOW: u32 = 401;
@@ -265,6 +267,7 @@ mod imp {
     const ID_TRAY_REATTACH: u32 = 403;
     const ID_TRAY_POWER_OFF: u32 = 404;
     const ID_TRAY_QUIT: u32 = 405;
+    const ID_TRAY_CONFIG_AUDIO: u32 = 406;
 
     // Dark-mode palette (COLORREF = 0x00BBGGRR)
     const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -586,6 +589,7 @@ mod imp {
         Reattach,
         RecheckBt,
         PowerOff,
+        ConfigureAudio,
     }
 
     struct UpdateProgress {
@@ -601,6 +605,7 @@ mod imp {
         update_dl: Option<Result<String, String>>,
         update_progress: Option<UpdateProgress>,
         driver_res: Option<Result<DriverInstallOutcome, String>>,
+        action_modal: Option<(String, Result<String, String>)>,
     }
 
     struct UiState {
@@ -689,6 +694,7 @@ mod imp {
         btn_power_off: Hwnd,
 
         btn_check_update: Hwnd,
+        btn_config_audio: Hwnd,
         btn_reattach: Hwnd,
         btn_tray: Hwnd,
 
@@ -754,6 +760,7 @@ mod imp {
         btn_test_haptics: Hwnd,
         btn_test_footsteps: Hwnd,
         btn_test_rumble: Hwnd,
+        btn_test_lightbar: Hwnd,
         lbl_test_opus_tip: Hwnd,
     }
 
@@ -819,6 +826,7 @@ mod imp {
                     update_dl: None,
                     update_progress: None,
                     driver_res: None,
+                    action_modal: None,
                 })),
                 dpi,
                 lang,
@@ -886,6 +894,7 @@ mod imp {
                 btn_recheck_bt: null_mut(),
                 btn_power_off: null_mut(),
                 btn_check_update: null_mut(),
+                btn_config_audio: null_mut(),
                 btn_reattach: null_mut(),
                 btn_tray: null_mut(),
                 conn_badge_color: RGB_MUTED,
@@ -942,6 +951,7 @@ mod imp {
                 btn_test_haptics: null_mut(),
                 btn_test_footsteps: null_mut(),
                 btn_test_rumble: null_mut(),
+                btn_test_lightbar: null_mut(),
                 lbl_test_opus_tip: null_mut(),
             }
         }
@@ -1210,6 +1220,12 @@ mod imp {
         AppendMenuW(
             menu,
             MF_STRING,
+            ID_TRAY_CONFIG_AUDIO as usize,
+            wide(tr.tray_config_audio).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
             ID_TRAY_REATTACH as usize,
             wide(tr.tray_reattach).as_ptr(),
         );
@@ -1247,6 +1263,9 @@ mod imp {
                 let st = &mut *ptr;
                 show_main_window(hwnd, st);
                 spawn_update_check(hwnd, st, false);
+            }
+            ID_TRAY_CONFIG_AUDIO => {
+                spawn_main_action(hwnd, &mut *ptr, MainAction::ConfigureAudio);
             }
             ID_TRAY_REATTACH => {
                 spawn_main_action(hwnd, &mut *ptr, MainAction::Reattach);
@@ -1294,6 +1313,7 @@ mod imp {
                 tr.btn_check_updates
             },
         );
+        st.set_text(st.btn_config_audio, tr.btn_config_audio);
         st.set_text(st.btn_reattach, tr.btn_reconnect);
         st.set_text(st.btn_tray, tr.btn_minimize_tray);
 
@@ -1342,6 +1362,7 @@ mod imp {
         st.set_text(st.btn_test_haptics, tr.btn_test_haptics);
         st.set_text(st.btn_test_footsteps, tr.btn_test_footsteps);
         st.set_text(st.btn_test_rumble, tr.btn_test_rumble);
+        st.set_text(st.btn_test_lightbar, tr.btn_test_lightbar);
         st.set_text(st.lbl_test_opus_tip, tr.tip_test_opus);
 
         let cur_l2 = get_combo(st.cmb_test_l2);
@@ -1512,10 +1533,11 @@ mod imp {
         st.btn_recheck_bt = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_recheck_bt, BS_PUSHBUTTON | WS_TABSTOP, 214, 410, 126, 28, ID_BTN_RECHECK_BT, FontKind::Small);
         st.btn_power_off = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_power_off, BS_PUSHBUTTON | WS_TABSTOP, 502, 410, 130, 28, ID_BTN_POWER_OFF, FontKind::Small);
 
-        // Quick Actions Row (`y=466..498`)
-        st.btn_check_update = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_check_updates, BS_PUSHBUTTON | WS_TABSTOP, 16, 466, 202, 32, ID_BTN_CHECK_UPDATE, FontKind::Bold);
-        st.btn_reattach = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_reconnect, BS_PUSHBUTTON | WS_TABSTOP, 228, 466, 202, 32, ID_BTN_REATTACH, FontKind::Bold);
-        st.btn_tray = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_minimize_tray, BS_PUSHBUTTON | WS_TABSTOP, 440, 466, 204, 32, ID_BTN_TRAY, FontKind::Bold);
+        // Quick Actions Row (`y=466..498`) — 4 balanced actions
+        st.btn_check_update = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_check_updates, BS_PUSHBUTTON | WS_TABSTOP, 16, 466, 150, 32, ID_BTN_CHECK_UPDATE, FontKind::Bold);
+        st.btn_config_audio = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_config_audio, BS_PUSHBUTTON | WS_TABSTOP, 174, 466, 156, 32, ID_BTN_CONFIG_AUDIO, FontKind::Bold);
+        st.btn_reattach = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_reconnect, BS_PUSHBUTTON | WS_TABSTOP, 338, 466, 150, 32, ID_BTN_REATTACH, FontKind::Bold);
+        st.btn_tray = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_minimize_tray, BS_PUSHBUTTON | WS_TABSTOP, 496, 466, 148, 32, ID_BTN_TRAY, FontKind::Bold);
 
         for b in [
             st.btn_cloak,
@@ -1525,6 +1547,7 @@ mod imp {
             st.btn_recheck_bt,
             st.btn_power_off,
             st.btn_check_update,
+            st.btn_config_audio,
             st.btn_reattach,
             st.btn_tray,
         ] {
@@ -1559,6 +1582,7 @@ mod imp {
             st.btn_recheck_bt,
             st.btn_power_off,
             st.btn_check_update,
+            st.btn_config_audio,
             st.btn_reattach,
             st.btn_tray,
         ]);
@@ -1723,8 +1747,9 @@ mod imp {
         set_combo_items(st.cmb_test_l2, &preset_labels, 4); // Bow Tension Snap
         set_combo_items(st.cmb_test_r2, &preset_labels, 3); // Weapon Break
 
-        // Card T2: Sound & HD Haptics Test (`x=16..644, y=430..514`)
-        st.hdr_test_sound = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_test_sound, SS_LEFT, 28, 438, 400, 17, 0, FontKind::Section);
+        // Card T2: Sound, Lightbar & HD Haptics Test (`x=16..644, y=430..514`)
+        st.hdr_test_sound = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_test_sound, SS_LEFT, 28, 438, 448, 17, 0, FontKind::Section);
+        st.btn_test_lightbar = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_lightbar, BS_PUSHBUTTON | WS_TABSTOP, 487, 434, 145, 23, ID_TEST_BTN_LIGHTBAR, FontKind::Small);
         st.btn_test_chime = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_chime, BS_PUSHBUTTON | WS_TABSTOP, 28, 461, 145, 28, ID_TEST_BTN_CHIME, FontKind::Small);
         st.btn_test_haptics = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_haptics, BS_PUSHBUTTON | WS_TABSTOP, 181, 461, 145, 28, ID_TEST_BTN_HAPTICS, FontKind::Small);
         st.btn_test_footsteps = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_test_footsteps, BS_PUSHBUTTON | WS_TABSTOP, 334, 461, 145, 28, ID_TEST_BTN_FOOTSTEPS, FontKind::Small);
@@ -1737,6 +1762,7 @@ mod imp {
         for b in [
             st.btn_test_apply_trig,
             st.btn_test_clear_trig,
+            st.btn_test_lightbar,
             st.btn_test_chime,
             st.btn_test_haptics,
             st.btn_test_footsteps,
@@ -1755,6 +1781,7 @@ mod imp {
             st.btn_test_apply_trig,
             st.btn_test_clear_trig,
             st.hdr_test_sound,
+            st.btn_test_lightbar,
             st.btn_test_chime,
             st.btn_test_haptics,
             st.btn_test_footsteps,
@@ -2148,15 +2175,20 @@ mod imp {
             )
         };
         st.set_text(st.lbl_tx_row, &tx_txt);
+        let led_suffix = match snap.last_game_lightbar {
+            Some((r, g, b)) => format!(" • LED:#{r:02X}{g:02X}{b:02X}"),
+            None => String::new(),
+        };
         st.set_text(
             st.lbl_pkts_row,
             &format!(
-                "In {} • Out {} • Aud {} • L2:0x{:02X} R2:0x{:02X}",
+                "In {} • Out {} • Aud {} • L2:{:02X} R2:{:02X}{}",
                 snap.input_reports,
                 snap.output_reports,
                 snap.bt_audio_packets,
                 snap.last_game_l2_mode,
-                snap.last_game_r2_mode
+                snap.last_game_r2_mode,
+                led_suffix
             ),
         );
 
@@ -2229,6 +2261,7 @@ mod imp {
         st.set_enabled(st.btn_power_off, !st.action_in_progress && snap.bt_connected);
         st.set_enabled(st.btn_recheck_bt, !st.action_in_progress);
         st.set_enabled(st.btn_reattach, !st.action_in_progress);
+        st.set_enabled(st.btn_config_audio, !st.action_in_progress);
 
         // Footer & Tray tooltip
         if !st.update_in_progress {
@@ -2255,6 +2288,7 @@ mod imp {
         for b in [
             st.btn_cloak,
             st.btn_uncloak,
+            st.btn_config_audio,
             st.btn_reattach,
             st.btn_recheck_bt,
             st.btn_power_off,
@@ -2263,6 +2297,8 @@ mod imp {
         }
         let mgr = Arc::clone(&st.mgr);
         let alive = Arc::clone(&st.alive);
+        let inbox = Arc::clone(&st.inbox);
+        let dlg_audio_title = strings(st.lang).dlg_audio_title.to_string();
         let hwnd_raw = hwnd as usize;
         std::thread::Builder::new()
             .name("ds-win-action".into())
@@ -2284,6 +2320,12 @@ mod imp {
                     }
                     MainAction::PowerOff => {
                         let _ = mgr.power_off_controller();
+                    }
+                    MainAction::ConfigureAudio => {
+                        let res = mgr.configure_dualsense_audio(hwnd_raw);
+                        if let Ok(mut b) = inbox.lock() {
+                            b.action_modal = Some((dlg_audio_title, res));
+                        }
                     }
                 }
                 if alive.load(Ordering::Acquire) {
@@ -2764,6 +2806,9 @@ mod imp {
                         ID_BTN_CHECK_UPDATE if code == BN_CLICKED => {
                             spawn_update_check(hwnd, st, false);
                         }
+                        ID_BTN_CONFIG_AUDIO if code == BN_CLICKED => {
+                            spawn_main_action(hwnd, st, MainAction::ConfigureAudio);
+                        }
                         ID_BTN_REATTACH if code == BN_CLICKED => {
                             spawn_main_action(hwnd, st, MainAction::Reattach);
                         }
@@ -2848,16 +2893,43 @@ mod imp {
                             let _ = st.mgr.test_play_sound(TestSoundKind::ClassicRumble);
                             refresh_live_status(hwnd, st);
                         }
+                        ID_TEST_BTN_LIGHTBAR if code == BN_CLICKED => {
+                            let _ = st.mgr.test_cycle_lightbar();
+                            refresh_live_status(hwnd, st);
+                        }
                         _ => {}
                     }
                 }
                 0
             }
             WM_APP_ACTION_DONE => {
+                let mut modal: Option<(String, Result<String, String>)> = None;
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     st.action_in_progress = false;
+                    modal = st.inbox.lock().ok().and_then(|mut b| b.action_modal.take());
                     refresh_live_status(hwnd, st);
+                }
+                if let Some((title, res)) = modal {
+                    let title_w = wide(&title);
+                    match res {
+                        Ok(msg) => {
+                            MessageBoxW(
+                                hwnd,
+                                wide(&msg).as_ptr(),
+                                title_w.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                        Err(e) => {
+                            MessageBoxW(
+                                hwnd,
+                                wide(&e).as_ptr(),
+                                title_w.as_ptr(),
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
+                    }
                 }
                 0
             }

@@ -2,6 +2,20 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.3] - 2026-12-08
+
+### Added
+- **Automated 4-Channel Quadraphonic Audio Configurator & Volume Mixer 100% Enforcer**:
+  - Added native Windows Core Audio configurator ([`win_audio.rs`](crates/dualsense-win/src/win_audio.rs)) accessible in 1 click via **Setup 4ch Audio** / **4-кан. звук** on the Main tab, Tray menu, or `DualSenseBridge.exe --configure-audio`, plus standalone [`scripts/windows/configure-dualsense-audio.ps1`](scripts/windows/configure-dualsense-audio.ps1).
+  - Automatically configures active DualSense USB audio endpoints to **Quadraphonic (4-ch 48 kHz 16-bit PCM, `0x33`)**, Full-Range speakers, **Enhancements / Spatial APOs OFF** (`PKEY_AudioEndpoint_Disable_SysFx = 1`), Master Volume 100%, and unmuted 100% per-app Volume Mixer sliders (with automatic non-elevated session check whenever a game opens 4-ch UAC audio).
+- **Hardware Test Lightbar Cycle & Live RGB Telemetry**:
+  - Added a **Test Lightbar** / **Тест подсветки** button on the `Test` tab to verify Bluetooth RGB output in 1 click.
+  - Added live `LED:#RRGGBB` telemetry in the Main tab metrics readout whenever a game updates lightbar colors.
+
+### Fixed
+- **Bluetooth Lightbar Unlock Timing & Immediate Color Sync**:
+  - Paced Bluetooth connect initialization packets (`15 ms` spacing, `40 ms` settle delay after `build_bt_lightbar_unlock_0x31()`) so the `LIGHT_OUT` unlock never gets dropped before custom colors arrive, and immediately applies active Lightbar / Player LED settings on connect or when changed in Settings.
+
 ## [0.2.2] - 2026-12-08
 
 ### Fixed & Optimized

@@ -37,6 +37,7 @@ pub struct Strings {
     pub btn_quit: &'static str,
     pub btn_check_updates: &'static str,
     pub btn_checking_updates: &'static str,
+    pub btn_config_audio: &'static str,
     pub btn_reconnect: &'static str,
     pub btn_minimize_tray: &'static str,
 
@@ -121,12 +122,14 @@ pub struct Strings {
     pub btn_test_haptics: &'static str,
     pub btn_test_footsteps: &'static str,
     pub btn_test_rumble: &'static str,
+    pub btn_test_lightbar: &'static str,
     pub tip_test_opus: &'static str,
     pub canvas_idle_hint: &'static str,
 
     // Tray Menu & Balloon
     pub tray_open: &'static str,
     pub tray_check_updates: &'static str,
+    pub tray_config_audio: &'static str,
     pub tray_reattach: &'static str,
     pub tray_power_off: &'static str,
     pub tray_quit: &'static str,
@@ -144,6 +147,7 @@ pub struct Strings {
     // Dialog titles & update progress
     pub dlg_update_title: &'static str,
     pub dlg_drivers_title: &'static str,
+    pub dlg_audio_title: &'static str,
     pub dlg_up_to_date: &'static str,
     pub dlg_no_releases: &'static str,
     pub dlg_update_avail_fmt: &'static str,
@@ -163,6 +167,7 @@ pub const STR_EN: Strings = Strings {
     btn_quit: "Quit",
     btn_check_updates: "Check Updates",
     btn_checking_updates: "Checking...",
+    btn_config_audio: "Setup 4ch Audio",
     btn_reconnect: "Reconnect USB",
     btn_minimize_tray: "Minimize to Tray",
 
@@ -226,7 +231,7 @@ pub const STR_EN: Strings = Strings {
     chk_double_0x39: "Double-Frame 0x39 (47 Hz Smooth BT)",
     chk_footstep_boost: "Micro-Haptics & Texture Detail Boost",
     lbl_haptics_gain: "HD Haptics Gain",
-    tip_quadraphonic: "mmsys.cpl -> Speakers (DualSense) -> Configure: Quadraphonic, Enhancements OFF",
+    tip_quadraphonic: "Auto via Main -> Setup 4ch Audio (Quadraphonic, Enhancements OFF, Mixer 100%)",
 
     chk_weak_bt_mode: "Weak BT Mode (-74% airtime, Haptics + Triggers)",
     lbl_bt_buffer: "Bluetooth Audio Buffer:",
@@ -242,11 +247,13 @@ pub const STR_EN: Strings = Strings {
     btn_test_haptics: "HD Haptics L/R",
     btn_test_footsteps: "Tactile Footsteps",
     btn_test_rumble: "Classic Rumble",
+    btn_test_lightbar: "Test Lightbar",
     tip_test_opus: "Speaker Chime streams real 48 kHz CELT Opus via opus.dll; Haptics tests 3 kHz VCM directly.",
     canvas_idle_hint: "Connect a Bluetooth DualSense to see live button presses, sticks & touchpad.",
 
     tray_open: "Open DualSense Bridge",
     tray_check_updates: "Check for Updates...",
+    tray_config_audio: "Configure 4ch Audio (Quad + 100%)",
     tray_reattach: "Reconnect Virtual USB",
     tray_power_off: "Power Off DualSense",
     tray_quit: "Quit DualSense Bridge",
@@ -292,6 +299,7 @@ pub const STR_EN: Strings = Strings {
 
     dlg_update_title: "DualSense Bridge Updates",
     dlg_drivers_title: "DualSense Bridge — Drivers",
+    dlg_audio_title: "DualSense 4-Channel Audio Setup",
     dlg_up_to_date: "You are already running the latest version",
     dlg_no_releases: "No GitHub releases published yet.",
     dlg_update_avail_fmt: "Download and update silently now?\n(Shows progress at the bottom and restarts DualSense Bridge automatically.)",
@@ -311,6 +319,7 @@ pub const STR_RU: Strings = Strings {
     btn_quit: "Выход",
     btn_check_updates: "Проверить обнову",
     btn_checking_updates: "Проверка...",
+    btn_config_audio: "4-кан. звук",
     btn_reconnect: "Переподкл. USB",
     btn_minimize_tray: "Свернуть в трей",
 
@@ -374,7 +383,7 @@ pub const STR_RU: Strings = Strings {
     chk_double_0x39: "Двойной кадр 0x39 (47 Гц плавный BT)",
     chk_footstep_boost: "Усиление микро-вибрации и текстур",
     lbl_haptics_gain: "Усиление HD-вибрации",
-    tip_quadraphonic: "mmsys.cpl -> Динамики (DualSense) -> Настроить: Квадрофонический, эффекты ВЫКЛ",
+    tip_quadraphonic: "Настройте кнопкой «4-кан. звук» на главной (Quadraphonic, без эффектов, 100%)",
 
     chk_weak_bt_mode: "Режим слабого BT (-74% трафика, вибро)",
     lbl_bt_buffer: "Буфер Bluetooth-аудио:",
@@ -390,11 +399,13 @@ pub const STR_RU: Strings = Strings {
     btn_test_haptics: "HD-вибрация Л/П",
     btn_test_footsteps: "Шаги / текстура",
     btn_test_rumble: "Обычный румбл",
+    btn_test_lightbar: "Тест подсветки",
     tip_test_opus: "Звук динамика проверяет 48 кГц CELT Opus (opus.dll); вибрация проверяет 3 кГц катушки.",
     canvas_idle_hint: "Подключите DualSense по Bluetooth для живого теста кнопок, стиков и тачпада.",
 
     tray_open: "Открыть DualSense Bridge",
     tray_check_updates: "Проверить обновления...",
+    tray_config_audio: "Настроить 4-кан. звук (Quad + 100%)",
     tray_reattach: "Переподключить вирт. USB",
     tray_power_off: "Выключить DualSense",
     tray_quit: "Выход из DualSense Bridge",
@@ -440,6 +451,7 @@ pub const STR_RU: Strings = Strings {
 
     dlg_update_title: "Обновления DualSense Bridge",
     dlg_drivers_title: "DualSense Bridge — Драйверы",
+    dlg_audio_title: "Настройка 4-кан. звука DualSense",
     dlg_up_to_date: "У вас уже установлена последняя версия",
     dlg_no_releases: "На GitHub пока нет опубликованных релизов.",
     dlg_update_avail_fmt: "Скачать и обновить тихо сейчас?\n(Прогресс отобразится снизу, приложение перезапустится автоматически.)",

@@ -4,18 +4,18 @@
 //! 1-slot flag-merging trigger coalescing, and live Bluetooth adapter & link health diagnostics.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dualsense_core::reports::{
-    parse_input_report, DualSenseInput, OutputReportCommand, Transport,
+    parse_input_report, DualSenseInput, LedBrightness, OutputReportCommand, Transport,
 };
 use dualsense_core::triggers::TriggerEffect;
 use dualsense_usbip::{
     bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01, BridgeAudioPipeline, BtProtocolState,
-    UsbIpServer, VirtualDualSense, VirtualDualSenseHooks, DUALSENSE_EDGE_PID,
+    LightbarMode, UsbIpServer, VirtualDualSense, VirtualDualSenseHooks, DUALSENSE_EDGE_PID,
 };
 
 use crate::config::BridgeSettings;
@@ -260,6 +260,7 @@ pub struct BridgeSnapshot {
     pub last_game_r2_mode: u8,
     pub last_game_l2_mode: u8,
     pub last_game_trig_cap: u8,
+    pub last_game_lightbar: Option<(u8, u8, u8)>,
     pub product_name: String,
     pub bt_mac: String,
     pub battery_percent: Option<u8>,
@@ -290,6 +291,7 @@ impl Default for BridgeSnapshot {
             last_game_r2_mode: 0,
             last_game_l2_mode: 0,
             last_game_trig_cap: 0,
+            last_game_lightbar: None,
             product_name: "Waiting for Bluetooth DualSense...".into(),
             bt_mac: "—".into(),
             battery_percent: None,
@@ -694,6 +696,7 @@ struct SharedState {
     last_game_r2_mode: u8,
     last_game_l2_mode: u8,
     last_game_trig_cap: u8,
+    last_game_lightbar: Option<(u8, u8, u8)>,
     wired_usb_detected: bool,
     virtual_attached: bool,
     product_name: String,
@@ -733,6 +736,7 @@ pub struct BridgeManager {
     bt_audio_packets: Arc<AtomicU64>,
     installing_drivers: AtomicBool,
     test_audio_busy: Arc<AtomicBool>,
+    test_lightbar_idx: AtomicU8,
     watcher_join: Mutex<Option<thread::JoinHandle<()>>>,
     out_tx_join: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -794,6 +798,7 @@ impl BridgeManager {
             last_game_r2_mode: 0,
             last_game_l2_mode: 0,
             last_game_trig_cap: 0,
+            last_game_lightbar: None,
             wired_usb_detected: false,
             virtual_attached: false,
             product_name: "Waiting for Bluetooth DualSense...".into(),
@@ -828,6 +833,7 @@ impl BridgeManager {
             bt_audio_packets: Arc::new(AtomicU64::new(0)),
             installing_drivers: AtomicBool::new(false),
             test_audio_busy: Arc::new(AtomicBool::new(false)),
+            test_lightbar_idx: AtomicU8::new(0),
             watcher_join: Mutex::new(None),
             out_tx_join: Mutex::new(None),
         })
@@ -910,6 +916,7 @@ impl BridgeManager {
 
         let mut mic_changed_to = None;
         let mut mute_or_spk_changed = false;
+        let mut lightbar_changed = false;
         let mut cancel_active = false;
 
         if let Ok(mut g) = self.shared.lock() {
@@ -920,6 +927,11 @@ impl BridgeManager {
                 || g.settings.speaker_enabled != new_settings.speaker_enabled
             {
                 mute_or_spk_changed = true;
+            }
+            if g.settings.lightbar_mode != new_settings.lightbar_mode
+                || g.settings.led_brightness != new_settings.led_brightness
+            {
+                lightbar_changed = true;
             }
             if g.settings.synthetic_mac != new_settings.synthetic_mac {
                 if let Some(ref raw09) = g.raw_f09.clone() {
@@ -959,6 +971,9 @@ impl BridgeManager {
                 .and_then(|vp| vp.as_ref().map(|h| h.vds.speaker_volume_and_mute()))
                 .unwrap_or((100, false));
             self.queue_speaker_volume_sync(vol_mute.0, vol_mute.1);
+        }
+        if lightbar_changed {
+            self.apply_current_lightbar_async();
         }
     }
 
@@ -1130,6 +1145,7 @@ impl BridgeManager {
             last_game_r2_mode: g.last_game_r2_mode,
             last_game_l2_mode: g.last_game_l2_mode,
             last_game_trig_cap: g.last_game_trig_cap,
+            last_game_lightbar: g.last_game_lightbar,
             product_name: g.product_name.clone(),
             bt_mac: g.bt_mac.clone(),
             battery_percent: if bt_connected {
@@ -1414,6 +1430,19 @@ impl BridgeManager {
                 if itf == 1 {
                     if alt == 0 {
                         mgr_itf.audio_pipe.clear();
+                    } else {
+                        let mgr_mix = Arc::clone(&mgr_itf);
+                        let _ = thread::Builder::new()
+                            .name("ds-win-mixer-fix".into())
+                            .spawn(move || {
+                                thread::sleep(Duration::from_millis(450));
+                                let n = crate::win_audio::enforce_dualsense_sessions_100();
+                                if n > 0 {
+                                    mgr_mix.push_log(format!(
+                                        "Volume Mixer: Raised {n} game session(s) on DualSense to 100%"
+                                    ));
+                                }
+                            });
                     }
                     mgr_itf.push_log(if alt != 0 {
                         "Game opened 4-ch 48 kHz Audio/Haptics stream".into()
@@ -1550,6 +1579,7 @@ impl BridgeManager {
                 g.last_game_r2_mode = 0;
                 g.last_game_l2_mode = 0;
                 g.last_game_trig_cap = 0;
+                g.last_game_lightbar = None;
                 g.radio_profile = radio_prof;
                 g.telemetry.reset(true);
             }
@@ -1586,23 +1616,29 @@ impl BridgeManager {
         let vds = self.ensure_virtual_pad(info.pid == DUALSENSE_EDGE_PID);
         self.push_log(format!("Connected {} ({})", info.product_name, bt_mac_str));
 
-        // Reset firmware motor power to 100%, unlock BT lightbar control, init audio/speaker & volume
-        let _ = self.send_bt_fixed(false, |proto, out| {
+        // Reset firmware motor power to 100%, unlock BT lightbar control (with settle delay),
+        // then initialize audio/speaker, volume & active Lightbar mode!
+        let _ = self.send_bt_fixed(settings.weak_bt_mode, |proto, out| {
             let p = proto.build_bt_init_motor_power_0x31();
             out[..p.len()].copy_from_slice(&p);
             p.len()
         });
-        let _ = self.send_bt_fixed(false, |proto, out| {
+        thread::sleep(Duration::from_millis(15));
+        let _ = self.send_bt_fixed(settings.weak_bt_mode, |proto, out| {
             let p = proto.build_bt_lightbar_unlock_0x31();
             out[..p.len()].copy_from_slice(&p);
             p.len()
         });
+        thread::sleep(Duration::from_millis(40));
         self.send_bt_audio_control(settings.mic_duplex_enabled);
         if settings.speaker_enabled {
+            thread::sleep(Duration::from_millis(15));
             self.send_bt_speaker_init();
         }
+        thread::sleep(Duration::from_millis(15));
         let (vol, muted) = vds.speaker_volume_and_mute();
         self.sync_speaker_volume_to_bt(vol, muted);
+        self.apply_current_lightbar();
 
         let mut mic_decoder = self.opus_lib.as_ref().and_then(|l| l.create_mic_decoder());
 
@@ -1667,6 +1703,7 @@ impl BridgeManager {
             g.headphones_plugged = false;
             g.hidhide_cloaked = false;
             g.last_input = DualSenseInput::default();
+            g.last_game_lightbar = None;
             g.telemetry.reset(false);
             g.last_status = "Bluetooth disconnected (Virtual USB pad stays attached for game)".into();
         }
@@ -1878,6 +1915,11 @@ impl BridgeManager {
             }
             if usb_0x02.len() > 37 && (usb_0x02[2] & 0x40) != 0 {
                 g.last_game_trig_cap = (usb_0x02[37] >> 4) & 0x0F;
+            }
+            if usb_0x02.len() >= 48 && (usb_0x02[2] & 0x04) != 0 {
+                g.last_game_lightbar = Some((usb_0x02[45], usb_0x02[46], usb_0x02[47]));
+            } else if usb_0x02.len() > 2 && (usb_0x02[2] & 0x08) != 0 {
+                g.last_game_lightbar = None;
             }
             if touches_audio_vol {
                 g.sent_audio_vol_mute = None;
@@ -2619,6 +2661,156 @@ impl BridgeManager {
             r2.label()
         ));
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_current_lightbar(&self) {
+        let (connected, mode, bright, bat, cached_game_rgb, weak_bt) = {
+            let Ok(g) = self.shared.lock() else {
+                return;
+            };
+            (
+                g.active.is_some(),
+                g.settings.lightbar_mode,
+                g.settings.led_brightness,
+                g.battery_percent,
+                g.last_game_lightbar,
+                g.settings.weak_bt_mode,
+            )
+        };
+        if !connected {
+            return;
+        }
+        let rgb = match mode {
+            LightbarMode::StaticRgb(r, g, b) => Some((r, g, b)),
+            LightbarMode::BatteryGradient => Some(if bat >= 60 {
+                (20, 220, 120)
+            } else if bat >= 25 {
+                (255, 170, 20)
+            } else {
+                (255, 30, 30)
+            }),
+            LightbarMode::GameNative => cached_game_rgb,
+        };
+        let Some((r, g, b)) = rgb else {
+            return;
+        };
+        let led_b = match bright {
+            1 => LedBrightness::Medium,
+            2 => LedBrightness::Low,
+            _ => LedBrightness::High,
+        };
+        let cmd = OutputReportCommand {
+            update_lightbar: true,
+            lightbar_r: r,
+            lightbar_g: g,
+            lightbar_b: b,
+            update_player_leds: true,
+            led_brightness: led_b,
+            ..Default::default()
+        };
+        let _ = self.send_bt_fixed(weak_bt, |proto, out| {
+            let p = cmd.encode_bt(proto.next_seq());
+            out[..p.len()].copy_from_slice(&p);
+            p.len()
+        });
+    }
+
+    #[allow(dead_code)]
+    fn apply_current_lightbar_async(&self) {
+        // Queue only needs non-blocking UI update when lightbar/brightness changes in Settings
+        let Some((r, g, b, led_b)) = (|| {
+            let g = self.shared.lock().ok()?;
+            if g.active.is_none() {
+                return None;
+            }
+            let rgb = match g.settings.lightbar_mode {
+                LightbarMode::StaticRgb(r, gv, b) => (r, gv, b),
+                LightbarMode::BatteryGradient => {
+                    if g.battery_percent >= 60 {
+                        (20, 220, 120)
+                    } else if g.battery_percent >= 25 {
+                        (255, 170, 20)
+                    } else {
+                        (255, 30, 30)
+                    }
+                }
+                LightbarMode::GameNative => g.last_game_lightbar.unwrap_or((0, 110, 255)),
+            };
+            let lb = match g.settings.led_brightness {
+                1 => LedBrightness::Medium,
+                2 => LedBrightness::Low,
+                _ => LedBrightness::High,
+            };
+            Some((rgb.0, rgb.1, rgb.2, lb))
+        })() else {
+            return;
+        };
+        let cmd = OutputReportCommand {
+            update_lightbar: true,
+            lightbar_r: r,
+            lightbar_g: g,
+            lightbar_b: b,
+            update_player_leds: true,
+            led_brightness: led_b,
+            ..Default::default()
+        };
+        let usb = cmd.encode_usb();
+        let (lock, cvar) = &*self.out_tx_queue;
+        if let Ok(mut q) = lock.lock() {
+            q.push_usb_0x02(&usb);
+            cvar.notify_one();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn test_cycle_lightbar(&self) -> Result<(u8, u8, u8), String> {
+        if !self.is_bt_connected() {
+            let msg = "Connect a Bluetooth DualSense first.";
+            self.push_log(format!("Hardware Test: {msg}"));
+            return Err(msg.into());
+        }
+        const COLORS: [(u8, u8, u8, &str); 5] = [
+            (0, 110, 255, "PlayStation Blue"),
+            (255, 160, 0, "BB Amber"),
+            (255, 25, 35, "Crimson"),
+            (20, 230, 110, "Chiral Emerald"),
+            (220, 230, 255, "Clean White"),
+        ];
+        let idx = (self.test_lightbar_idx.fetch_add(1, Ordering::Relaxed) as usize) % COLORS.len();
+        let (r, g, b, label) = COLORS[idx];
+        let cmd = OutputReportCommand {
+            update_lightbar: true,
+            lightbar_r: r,
+            lightbar_g: g,
+            lightbar_b: b,
+            update_player_leds: true,
+            ..Default::default()
+        };
+        let weak_bt = self
+            .shared
+            .lock()
+            .map(|g| g.settings.weak_bt_mode)
+            .unwrap_or(false);
+        self.send_bt_fixed(weak_bt, |proto, out| {
+            let p = cmd.encode_bt(proto.next_seq());
+            out[..p.len()].copy_from_slice(&p);
+            p.len()
+        })?;
+        self.push_log(format!(
+            "Hardware Test: Lightbar -> {label} (#{r:02X}{g:02X}{b:02X})"
+        ));
+        Ok((r, g, b))
+    }
+
+    #[allow(dead_code)]
+    pub fn configure_dualsense_audio(&self, hwnd_raw: usize) -> Result<String, String> {
+        let res = crate::win_audio::configure_dualsense_audio_with_uac(hwnd_raw);
+        match &res {
+            Ok(msg) => self.push_log(format!("4-ch Audio Setup: {msg}")),
+            Err(e) => self.push_log(format!("4-ch Audio Setup: {e}")),
+        }
+        res
     }
 
     #[allow(dead_code)]

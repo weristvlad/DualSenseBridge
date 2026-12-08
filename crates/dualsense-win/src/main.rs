@@ -14,6 +14,7 @@ mod pad_canvas_win32;
 mod pad_vector_data;
 mod ui_win32;
 mod updater;
+mod win_audio;
 mod win_hid;
 mod win_system;
 
@@ -59,6 +60,7 @@ fn print_help() {
          \tDualSenseBridge.exe                 Launch Settings window & System Tray\n\
          \tDualSenseBridge.exe --minimized     Start minimized in the System Tray\n\
          \tDualSenseBridge.exe --install-deps  Auto-install missing usbip-win2 & HidHide drivers\n\
+         \tDualSenseBridge.exe --configure-audio  Configure Quadraphonic 4-ch audio & 100% mixer\n\
          \tDualSenseBridge.exe --cli           Run headless in terminal with live telemetry\n\
          \tDualSenseBridge.exe --selftest      Verify USB/IP, DualSense protocol & dependencies\n\
          \tDualSenseBridge.exe --version       Print version\n\
@@ -240,10 +242,15 @@ fn main() {
     let is_version = args.iter().any(|a| a == "--version" || a == "-V");
     let is_selftest = args.iter().any(|a| a == "--selftest");
     let is_install_deps = args.iter().any(|a| a == "--install-deps");
+    let is_configure_audio = args.iter().any(|a| a == "--configure-audio");
+    let configure_audio_out = args
+        .windows(2)
+        .find(|w| w[0] == "--out")
+        .map(|w| w[1].clone());
     let is_cli = args.iter().any(|a| a == "--cli" || a == "--headless");
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
-    if is_help || is_version || is_selftest || is_install_deps || is_cli {
+    if is_help || is_version || is_selftest || is_install_deps || is_configure_audio || is_cli {
         attach_parent_console_if_cli();
     }
 
@@ -274,6 +281,33 @@ fn main() {
             }
         }
         return;
+    }
+
+    if is_configure_audio {
+        let code = match win_audio::configure_dualsense_audio_all() {
+            Ok(res) if !res.needs_elevation => {
+                println!("{}", res.summary);
+                if let Some(ref path) = configure_audio_out {
+                    let _ = std::fs::write(path, &res.summary);
+                }
+                0
+            }
+            Ok(res) => {
+                eprintln!("{}", res.summary);
+                if let Some(ref path) = configure_audio_out {
+                    let _ = std::fs::write(path, &res.summary);
+                }
+                1
+            }
+            Err(e) => {
+                eprintln!("[FAIL] {e}");
+                if let Some(ref path) = configure_audio_out {
+                    let _ = std::fs::write(path, &e);
+                }
+                1
+            }
+        };
+        std::process::exit(code);
     }
 
     if is_selftest {

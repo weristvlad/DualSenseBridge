@@ -2,7 +2,7 @@
 //! All protocol fields are big-endian per Linux `Documentation/usb/usbip_protocol.rst`.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -193,11 +193,17 @@ fn write_ret_header(
     buf.extend_from_slice(&hdr);
 }
 
+struct ClientSlot {
+    stream: Option<TcpStream>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
 /// TCP USB/IP 1.1.1 server exporting a single virtual USB device on loopback (`127.0.0.1:port`).
 pub struct UsbIpServer {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
+    clients: Arc<Mutex<Vec<ClientSlot>>>,
 }
 
 impl UsbIpServer {
@@ -221,6 +227,8 @@ impl UsbIpServer {
         let active_gen = Arc::new(AtomicU64::new(0));
         let on_log = Arc::new(on_log);
         let on_attach = Arc::new(on_attach);
+        let clients = Arc::new(Mutex::new(Vec::<ClientSlot>::new()));
+        let clients_bg = Arc::clone(&clients);
 
         on_log(format!(
             "USB/IP 1.1.1 server listening on {} (bus_id {})",
@@ -234,16 +242,26 @@ impl UsbIpServer {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            let shut_copy = stream.try_clone().ok();
                             let dev = Arc::clone(&device);
                             let st = Arc::clone(&stop_bg);
                             let gen_ref = Arc::clone(&active_gen);
                             let log = Arc::clone(&on_log);
                             let att = Arc::clone(&on_attach);
-                            let _ = thread::Builder::new()
+                            if let Ok(ch) = thread::Builder::new()
                                 .name("usbip-client".into())
                                 .spawn(move || {
                                     handle_client(stream, dev, st, gen_ref, log, att);
-                                });
+                                })
+                            {
+                                if let Ok(mut list) = clients_bg.lock() {
+                                    list.retain(|s| s.join.as_ref().map(|j| !j.is_finished()).unwrap_or(false));
+                                    list.push(ClientSlot {
+                                        stream: shut_copy,
+                                        join: Some(ch),
+                                    });
+                                }
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(15));
@@ -260,6 +278,7 @@ impl UsbIpServer {
             local_addr,
             stop,
             join: Some(join),
+            clients,
         })
     }
 
@@ -269,8 +288,26 @@ impl UsbIpServer {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut list) = self.clients.lock() {
+            for slot in list.iter_mut() {
+                if let Some(ref s) = slot.stream {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+        let drained = self
+            .clients
+            .lock()
+            .ok()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for mut slot in drained {
+            if let Some(j) = slot.join.take() {
+                let _ = j.join();
+            }
         }
     }
 }
@@ -345,6 +382,10 @@ fn handle_client<D: UsbIpDevice>(
                 Err(_) => return,
             };
             let my_gen = active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            if my_gen > 1 {
+                // Purge any stale PendingHidIn URBs or ISO endpoints left by a superseded import session
+                device.detached();
+            }
             let conn = Arc::new(UsbIpConnection::new(writer_stream));
             on_log(format!("USB/IP: virtual DualSense attached (bus {})", info.bus_id));
             on_attach(true);

@@ -497,6 +497,8 @@ pub unsafe extern "C" fn ds_bt_build_audio_0x36_with_state(
         return;
     }
     let state_usb_63 = OutputReportCommand::from(&*state_spec).encode_usb();
+    let mut state_usb_64 = [0u8; 64];
+    state_usb_64[..63].copy_from_slice(&state_usb_63);
     let hap_arr: &[i8; 64] = &*(hap_64 as *const [i8; 64]);
     let opus_opt: Option<&[u8; 200]> = if opus_200_or_null.is_null() {
         None
@@ -509,7 +511,7 @@ pub unsafe extern "C" fn ds_bt_build_audio_0x36_with_state(
         buf_len,
         headphones,
         mic_enabled,
-        &state_usb_63,
+        &state_usb_64,
         hap_arr,
         opus_opt,
     );

@@ -570,12 +570,16 @@ mod tests {
         cmd.lightbar_g = 200;
         cmd.lightbar_b = 255;
         cmd.host_timestamp = 0x1357_2468;
-        let usb = cmd.encode_usb();
+        let usb63 = cmd.encode_usb();
+        let mut usb = [0u8; 64];
+        usb[..63].copy_from_slice(&usb63);
+        usb[63] = 0x5A; // Verify DualSense Edge byte 63 survives embedded 0x36!
 
         let hap = [12i8; 64];
         let mut opus = [0u8; 200];
         opus[0] = 0xF4;
         let pkt = bt_build_audio_0x36_with_state(3, 17, 56, false, false, &usb, &hap, Some(&opus));
+        assert_eq!(pkt[75], 0x5A);
         assert_eq!(pkt[0], 0x36);
         assert_eq!(pkt[1], 0x30);
         assert_eq!(pkt[2], 0x91);

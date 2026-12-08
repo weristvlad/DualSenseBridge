@@ -143,12 +143,16 @@ pub struct Strings {
 
     // Dialog titles & update progress
     pub dlg_update_title: &'static str,
+    pub dlg_drivers_title: &'static str,
     pub dlg_up_to_date: &'static str,
     pub dlg_no_releases: &'static str,
     pub dlg_update_avail_fmt: &'static str,
     pub dlg_update_fail_prefix: &'static str,
     pub upd_downloading: &'static str,
     pub upd_installing: &'static str,
+    pub usbip_missing: &'static str,
+    pub tray_update_avail_title: &'static str,
+    pub tray_update_avail_body: &'static str,
 }
 
 pub const STR_EN: Strings = Strings {
@@ -287,12 +291,16 @@ pub const STR_EN: Strings = Strings {
     ],
 
     dlg_update_title: "DualSense Bridge Updates",
+    dlg_drivers_title: "DualSense Bridge — Drivers",
     dlg_up_to_date: "You are already running the latest version",
     dlg_no_releases: "No GitHub releases published yet.",
     dlg_update_avail_fmt: "Download and update silently now?\n(Shows progress at the bottom and restarts DualSense Bridge automatically.)",
     dlg_update_fail_prefix: "Could not check GitHub updates:",
     upd_downloading: "Updating to v",
     upd_installing: "Installing update & restarting...",
+    usbip_missing: "MISSING",
+    tray_update_avail_title: "DualSense Bridge update available",
+    tray_update_avail_body: "Open DualSense Bridge and click Check Updates to install.",
 };
 
 pub const STR_RU: Strings = Strings {
@@ -368,7 +376,7 @@ pub const STR_RU: Strings = Strings {
     lbl_haptics_gain: "Усиление HD-вибрации",
     tip_quadraphonic: "mmsys.cpl -> Динамики (DualSense) -> Настроить: Квадрофонический, эффекты ВЫКЛ",
 
-    chk_weak_bt_mode: "Режим слабого BT (-74% трафика, вибро+курки)",
+    chk_weak_bt_mode: "Режим слабого BT (-74% трафика, вибро)",
     lbl_bt_buffer: "Буфер Bluetooth-аудио:",
     lbl_max_lat: "Макс. задержка очереди вибро:",
     btn_reset_defaults: "Сбросить",
@@ -431,12 +439,16 @@ pub const STR_RU: Strings = Strings {
     ],
 
     dlg_update_title: "Обновления DualSense Bridge",
+    dlg_drivers_title: "DualSense Bridge — Драйверы",
     dlg_up_to_date: "У вас уже установлена последняя версия",
     dlg_no_releases: "На GitHub пока нет опубликованных релизов.",
     dlg_update_avail_fmt: "Скачать и обновить тихо сейчас?\n(Прогресс отобразится снизу, приложение перезапустится автоматически.)",
     dlg_update_fail_prefix: "Не удалось проверить обновления на GitHub:",
     upd_downloading: "Обновление до v",
     upd_installing: "Установка и перезапуск...",
+    usbip_missing: "НЕТ",
+    tray_update_avail_title: "Доступно обновление DualSense Bridge",
+    tray_update_avail_body: "Откройте приложение и нажмите «Проверить обнову».",
 };
 
 pub fn strings(lang: Lang) -> &'static Strings {

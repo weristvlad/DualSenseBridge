@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -140,11 +140,12 @@ impl IsoScheduler {
         let now = self.now_us();
         let (lock, cvar) = &*self.state;
         if let Ok(mut q) = lock.lock() {
+            // Keep a free-running 1 ms USB SOF grid within a 5 ms catch-up window instead of slipping slow!
             let start = q
                 .next_due_us
                 .get(&ep_key)
                 .copied()
-                .filter(|&d| d > now)
+                .filter(|&d| d > now || now.saturating_sub(d) < 5_000)
                 .unwrap_or(now);
             let due = start.saturating_add((num_packets as u64).max(1) * 1000);
             q.next_due_us.insert(ep_key, due);
@@ -208,8 +209,8 @@ impl IsoScheduler {
             let now_us = origin.elapsed().as_micros() as u64;
             if due_us > now_us {
                 let wait_us = due_us - now_us;
-                if wait_us > 1_200 {
-                    let sleep_us = (wait_us - 600).min(2_000);
+                if wait_us > 350 {
+                    let sleep_us = wait_us - 250;
                     let _ = cvar.wait_timeout(guard, Duration::from_micros(sleep_us));
                     continue;
                 }
@@ -260,6 +261,8 @@ pub struct VirtualDualSense {
     hooks: Arc<VirtualDualSenseHooks>,
     audio_streaming: AtomicBool,
     mic_streaming: AtomicBool,
+    spk_vol_pct: AtomicU8,
+    spk_muted: AtomicBool,
 }
 
 impl VirtualDualSense {
@@ -278,7 +281,7 @@ impl VirtualDualSense {
             }),
             audio_ctrl: Mutex::new(AudioCtrlState {
                 alt: [0; 4],
-                spk_volume: 0,       // 0 dB -> 100 on DualSense scale
+                spk_volume: 0,        // 0 dB -> 100 on DualSense scale
                 mic_volume: 48 * 256, // +48 dB
                 spk_mute: 0,
                 mic_mute: 0,
@@ -287,6 +290,8 @@ impl VirtualDualSense {
             hooks: Arc::new(hooks),
             audio_streaming: AtomicBool::new(false),
             mic_streaming: AtomicBool::new(false),
+            spk_vol_pct: AtomicU8::new(100),
+            spk_muted: AtomicBool::new(false),
         }
     }
 
@@ -302,14 +307,12 @@ impl VirtualDualSense {
         self.mic_streaming.load(AtomicOrd::Relaxed)
     }
 
-    /// Maps UAC 1.0 volume (-100..0 dB) into DualSense speaker range (0..100) + mute flag.
+    /// Lock-free UAC 1.0 volume (0..100) + mute flag.
     pub fn speaker_volume_and_mute(&self) -> (u8, bool) {
-        if let Ok(st) = self.audio_ctrl.lock() {
-            let vol = (100 + (st.spk_volume as i32) / 256).clamp(0, 100) as u8;
-            (vol, st.spk_mute != 0)
-        } else {
-            (88, false)
-        }
+        (
+            self.spk_vol_pct.load(AtomicOrd::Relaxed),
+            self.spk_muted.load(AtomicOrd::Relaxed),
+        )
     }
 
     /// Pushes a 64-byte USB Input Report `0x01` from the physical Bluetooth DualSense to Windows HID.
@@ -462,11 +465,13 @@ impl VirtualDualSense {
             0x09 => {
                 // SET_REPORT (Control Pipe Output Report 0x02 or Feature Report)
                 if report_type == 2 && (report_id == 0x02 || report_id == 0x00) && !out_data.is_empty() {
-                    // Distinguish prefixed USB Report 0x02 (48B DS5 / 64B Edge) from unprefixed payload
-                    // (47B DS5 / 63B Edge) whose first byte valid_flag0 might happen to equal 0x02!
+                    // Distinguish prefixed USB Report 0x02 (48B DS5 / 64B Edge, or Edge 63B starting with 0x02)
+                    // from unprefixed SetStateData payload (47B DS5 / 63B Edge) whose valid_flag0 happens to equal 0x02.
                     let expected_body = if self.edge { 63 } else { 47 };
-                    let already_prefixed =
-                        out_data[0] == 0x02 && out_data.len() != expected_body;
+                    let already_prefixed = out_data[0] == 0x02
+                        && (out_data.len() == expected_body + 1
+                            || out_data.len() != expected_body
+                            || report_id == 0x00);
                     if already_prefixed {
                         (self.hooks.output_report)(out_data);
                     } else {
@@ -537,7 +542,10 @@ impl VirtualDualSense {
                 }
                 if is_spk && (control == 1 || control == 2) {
                     let vol = (100 + (g.spk_volume as i32) / 256).clamp(0, 100) as u8;
-                    notify_vol = Some((vol, g.spk_mute != 0));
+                    let muted = g.spk_mute != 0;
+                    self.spk_vol_pct.store(vol, AtomicOrd::Relaxed);
+                    self.spk_muted.store(muted, AtomicOrd::Relaxed);
+                    notify_vol = Some((vol, muted));
                 }
             }
             if let Some((v, m)) = notify_vol {
@@ -600,10 +608,38 @@ impl UsbIpDevice for VirtualDualSense {
 
         if urb.is_iso() {
             if !urb.dir_in && ep == EP_AUDIO_OUT {
+                // Coalesce all contiguous/fragmented ISO packets in this URB into 1 push call (10x fewer locks!)
+                let mut stack = [0u8; 8192];
+                let mut total = 0usize;
+                let mut heap: Option<Vec<u8>> = None;
+                let mut is_contiguous = true;
                 for pkt in &urb.iso_packets {
                     let end = (pkt.offset + pkt.length).min(urb.out_data.len());
                     if pkt.offset < end {
-                        (self.hooks.audio_out_4ch)(&urb.out_data[pkt.offset..end]);
+                        let chunk = &urb.out_data[pkt.offset..end];
+                        if pkt.offset != total {
+                            is_contiguous = false;
+                        }
+                        if heap.is_none() && total + chunk.len() <= stack.len() {
+                            stack[total..total + chunk.len()].copy_from_slice(chunk);
+                        } else {
+                            let h = heap.get_or_insert_with(|| {
+                                let mut v = Vec::with_capacity((total + chunk.len()).max(16384));
+                                v.extend_from_slice(&stack[..total]);
+                                v
+                            });
+                            h.extend_from_slice(chunk);
+                        }
+                        total += chunk.len();
+                    }
+                }
+                if total > 0 {
+                    if let Some(ref h) = heap {
+                        (self.hooks.audio_out_4ch)(h);
+                    } else if is_contiguous && total <= urb.out_data.len() {
+                        (self.hooks.audio_out_4ch)(&urb.out_data[..total]);
+                    } else {
+                        (self.hooks.audio_out_4ch)(&stack[..total]);
                     }
                 }
             }
@@ -645,12 +681,12 @@ impl UsbIpDevice for VirtualDualSense {
                         st.latest_sent = true;
                         Some(latest)
                     } else {
-                        st.pending.push_back(PendingHidIn { urb: urb.clone(), conn: Arc::clone(&conn) });
-                        None
+                        st.pending.push_back(PendingHidIn { urb, conn: Arc::clone(&conn) });
+                        return;
                     }
                 } else {
-                    st.pending.push_back(PendingHidIn { urb: urb.clone(), conn: Arc::clone(&conn) });
-                    None
+                    st.pending.push_back(PendingHidIn { urb, conn: Arc::clone(&conn) });
+                    return;
                 }
             };
             if let Some(data) = immediate {

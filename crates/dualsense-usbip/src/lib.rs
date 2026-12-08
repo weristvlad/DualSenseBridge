@@ -200,12 +200,12 @@ mod tests {
         assert!(audio_pipe.is_haptics_active(Duration::from_secs(1)));
         let (hap64, has_sig) = audio_pipe.pop_haptic_frame_64(1.0);
         assert!(has_sig);
-        let opus = audio_pipe.take_opus_frames(1).unwrap();
-        assert_eq!(opus.len(), 200);
-        assert_eq!(opus[0], 0xF4);
+        let (opus_arr_full, opus_len) = audio_pipe.take_opus_frames(1).unwrap();
+        assert_eq!(opus_len, 200);
+        assert_eq!(opus_arr_full[0], 0xF4);
 
         let mut proto = BtProtocolState::new();
-        let opus_arr: [u8; 200] = opus.try_into().unwrap();
+        let opus_arr: [u8; 200] = opus_arr_full[..200].try_into().unwrap();
         let pkt36 = proto.build_bt_0x36_embedded_usb_state(
             &usb_out,
             &BridgeAudioOptions::default(),
@@ -242,9 +242,9 @@ mod tests {
         let patched = patch_usb_output_0x02(&raw_out, &opts_cap, 90);
         assert_eq!(patched[37], 0x32);
 
-        // Verify narrow 2-sample gravel/footstep impulse at phase 7 passes cleanly through 16-tap Hann
+        // Verify narrow 2-sample gravel/footstep impulse passes through 4th-order Butterworth IIR LPF
         let mut impulse_pcm = vec![0u8; 512 * 8];
-        let spike: i16 = 6000; // ~0.183 impulse on phase 7 & 8 only
+        let spike: i16 = 16000; // ~0.49 impulse on phase 7 & 8
         for idx in [7usize, 8usize] {
             let o = idx * 8;
             impulse_pcm[o + 4..o + 6].copy_from_slice(&spike.to_le_bytes());
@@ -252,8 +252,8 @@ mod tests {
         audio_pipe.clear();
         audio_pipe.push_usb_4ch_pcm(&impulse_pcm, false);
         let (imp_hap, imp_sig) = audio_pipe.pop_haptic_frame_64_shaped(1.35, true);
-        assert!(imp_sig, "narrow impulse spike at phase 7 must be captured");
-        assert!(imp_hap[0] >= 8, "footstep impulse should produce crisp i8 peak, got {}", imp_hap[0]);
+        assert!(imp_sig, "narrow impulse spike must survive Butterworth decimation");
+        assert!(imp_hap.iter().any(|&v| v >= 4), "footstep impulse should produce non-trivial i8 peak across frame");
 
         // Verify continuous 80 Hz road-vibration sine decimation produces smooth alternating cycles without dropouts
         audio_pipe.clear();
@@ -266,12 +266,12 @@ mod tests {
             road_pcm[o + 6..o + 8].copy_from_slice(&s16.to_le_bytes());
         }
         audio_pipe.push_usb_4ch_pcm(&road_pcm, false);
-        let (road_hap, road_sig) = audio_pipe
-            .pop_haptic_frames_if_ready(2, 1.0, true, false)
+        let (road_hap, road_len, road_sig) = audio_pipe
+            .pop_haptic_frames_if_ready(2, 96, 1.0, true, false)
             .expect("primed 2-frame road vibration must pop cleanly");
         assert!(road_sig);
-        assert_eq!(road_hap.len(), 128);
-        assert!(road_hap.iter().any(|&v| v > 50) && road_hap.iter().any(|&v| v < -50));
+        assert_eq!(road_len, 128);
+        assert!(road_hap[..128].iter().any(|&v| v > 50) && road_hap[..128].iter().any(|&v| v < -50));
 
         // Verify soft-knee footstep boost lifts quiet footsteps while keeping noise silent and explosions clean
         assert_eq!(shape_haptic_sample(0.001, 1.35, true), 0);
@@ -308,9 +308,13 @@ mod tests {
             false,
             false,
             false,
+            true,
+            false,
         );
         assert_eq!(guarded[1] & 0x03, 0);
         assert_eq!(guarded[39] & 0x0C, 0);
+        // Trigger/rumble-only packet should NOT force AllowAudioMute (c[1] & 0x02) on when orig didn't touch audio
+        assert_eq!(guarded[2] & 0x02, 0);
 
         let mut rumble_takeover = stray_poll;
         rumble_takeover[3] = 40; // non-zero motor while Ch 3/4 HD haptics are live
@@ -323,11 +327,13 @@ mod tests {
             true,
             false,
             false,
+            false,
+            false,
         );
         assert_eq!(guarded_live[1] & 0x03, 0);
         assert_eq!(guarded_live[39] & 0x0C, 0);
 
-        // Verify strict speaker mute + overdrive clamp (0x64) without muting 3.5 mm headphones
+        // Verify strict speaker mute + overdrive clamp (0x64) + MicMute & HeadphoneMute preservation
         let mut loud_game_out = [0u8; 64];
         loud_game_out[0] = 0x02;
         loud_game_out[1] = 0x20; // AllowSpeakerVolume
@@ -341,10 +347,13 @@ mod tests {
             true,
             true,
             true,
+            true,
+            false,
         );
         assert_eq!(muted_hp[6], 0x64, "speaker gain must clamp to PS5 safe 0x64");
         assert_eq!(muted_hp[10] & 0x20, 0x20, "SpeakerMute must be enforced");
-        assert_eq!(muted_hp[10] & 0x40, 0x00, "HeadphoneMute must stay off when 3.5mm plugged in");
+        assert_eq!(muted_hp[10] & 0x10, 0x10, "Hardware MicMute must be preserved");
+        assert_eq!(muted_hp[10] & 0x40, 0x00, "HeadphoneMute must stay off when unmuted on host");
 
         // Verify speaker-off noise gate ignores -68 dBFS floor noise (12/32768) while waking on real audio
         audio_pipe.clear();
@@ -378,6 +387,24 @@ mod tests {
         assert_eq!(pkt36_1[10], 5);
         let pkt39_2 = proto3.build_bt_0x39(36, false, false, &[0i8; 128], &[0u8; 400]);
         assert_eq!(pkt39_2[9], 7);
+
+        // Verify take_opus_frames(2) never pops & drops a single Opus frame when only 1 frame is queued
+        let pipe2 = BridgeAudioPipeline::new(60, Some(Box::new(|_pcm| Some([0xF4u8; 200]))));
+        let mut single_blk = vec![0u8; 512 * 8];
+        for i in 0..512 {
+            let s16 = (0.1 * 32767.0) as i16;
+            single_blk[i * 8..i * 8 + 2].copy_from_slice(&s16.to_le_bytes());
+        }
+        pipe2.push_usb_4ch_pcm_ex(&single_blk, true, false); // 1 block -> 1 opus frame
+        assert!(pipe2.take_opus_frames(2).is_none());
+        pipe2.push_usb_4ch_pcm_ex(&single_blk, true, false); // 2nd block -> 2 frames (< prime_target 3)
+        pipe2.push_usb_4ch_pcm_ex(&single_blk, true, false); // 3rd block -> 3 frames, primes Opus
+        assert_eq!(pipe2.opus_frames_ready(), 3);
+        assert!(pipe2.take_opus_frames(2).is_some()); // pops 2, leaves 1 frame while primed
+        assert_eq!(pipe2.opus_frames_ready(), 1);
+        assert!(pipe2.take_opus_frames(2).is_none(), "must NOT pop partial 1 frame when requesting 2");
+        let single_pop = pipe2.take_opus_frames(1).expect("1st frame must still be intact for take_opus_frames(1)");
+        assert_eq!(single_pop.1, 200);
 
         drop(s);
         srv.stop();

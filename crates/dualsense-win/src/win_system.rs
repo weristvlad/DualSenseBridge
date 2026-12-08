@@ -295,23 +295,34 @@ pub fn is_bt_cloaked_in_hidhide(bt_instance_id: &str) -> bool {
     if st.contains("off") || st.contains("false") || (!st.contains("on") && !st.contains("true")) {
         return false;
     }
-    // Verify our own executable is registered in HidHide's application whitelist
-    if let Ok(self_exe) = std::env::current_exe() {
-        let mut cmd3 = Command::new(&cli);
-        cmd3.arg("--app-list");
-        hide_console_window(&mut cmd3);
-        if let Ok(out3) = cmd3.output() {
-            if out3.status.success() {
-                let apps = String::from_utf8_lossy(&out3.stdout).to_ascii_uppercase();
-                let exe_name = self_exe
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_ascii_uppercase())
-                    .unwrap_or_default();
-                if !exe_name.is_empty() && !apps.contains(&exe_name) {
-                    return false;
-                }
-            }
-        }
+    // Verify our own executable is registered in HidHide's application whitelist (full drive-less NT path match)
+    let Ok(self_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd3 = Command::new(&cli);
+    cmd3.arg("--app-list");
+    hide_console_window(&mut cmd3);
+    let Ok(out3) = cmd3.output() else {
+        return false;
+    };
+    if !out3.status.success() {
+        return false;
+    }
+    let apps = String::from_utf8_lossy(&out3.stdout).to_ascii_uppercase();
+    let full_upper = self_exe
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_uppercase();
+    let driveless = if full_upper.len() > 2 && full_upper.as_bytes()[1] == b':' {
+        &full_upper[2..]
+    } else {
+        full_upper.as_str()
+    };
+    if !driveless.is_empty() && !apps.lines().any(|line| {
+        let l = line.trim().trim_matches('"');
+        l.ends_with(driveless) || l == full_upper
+    }) {
+        return false;
     }
     true
 }
@@ -714,6 +725,13 @@ mod win_rt {
     }
 
     pub fn is_start_with_windows_enabled() -> bool {
+        let Ok(self_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let expected = self_exe
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
         let subkey = wide_nul(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let val_name = wide_nul("DualSenseBridge");
         let mut hkey: isize = 0;
@@ -721,12 +739,27 @@ mod win_rt {
             return false;
         }
         let mut ty = 0u32;
-        let mut cb = 0u32;
-        let exists = unsafe {
-            RegQueryValueExW(hkey, val_name.as_ptr(), std::ptr::null_mut(), &mut ty, std::ptr::null_mut(), &mut cb) == 0
+        let mut buf = [0u16; 520];
+        let mut cb = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb,
+            ) == 0
         };
         unsafe { RegCloseKey(hkey) };
-        exists
+        if !ok || (ty != REG_SZ && ty != 2) || cb < 2 {
+            return false;
+        }
+        let units = ((cb as usize) / 2).min(buf.len());
+        let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+        let raw_val = String::from_utf16_lossy(&buf[..end]);
+        let val_path = raw_val.trim().trim_matches('"').to_ascii_lowercase();
+        !val_path.is_empty() && val_path == expected
     }
 
     /// Launches an elevated (UAC `"runas"`) PowerShell installer to download and silently install
@@ -744,7 +777,8 @@ mod win_rt {
             });
         }
 
-        let script_path = std::env::temp_dir().join("DualSenseBridge-InstallDrivers.ps1");
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("dsbridge-drivers-{pid}.ps1"));
         let script_body = build_driver_install_ps1(install_usbip, install_hidhide);
         std::fs::write(&script_path, script_body)
             .map_err(|e| format!("Failed to write temporary installer script: {e}"))?;
@@ -790,13 +824,15 @@ mod win_rt {
             return Err(format!("Failed to launch elevated installer (Win32 error {err})."));
         }
 
+        if sei.h_process.is_null() {
+            let _ = std::fs::remove_file(&script_path);
+            return Err("Elevated installer process handle was not returned by Windows.".into());
+        }
         let mut exit_code: u32 = 0;
-        if !sei.h_process.is_null() {
-            unsafe {
-                WaitForSingleObject(sei.h_process, INFINITE);
-                GetExitCodeProcess(sei.h_process, &mut exit_code);
-                CloseHandle(sei.h_process);
-            }
+        unsafe {
+            WaitForSingleObject(sei.h_process, INFINITE);
+            GetExitCodeProcess(sei.h_process, &mut exit_code);
+            CloseHandle(sei.h_process);
         }
         let _ = std::fs::remove_file(&script_path);
 
@@ -872,13 +908,15 @@ mod win_rt {
             return Err(format!("Failed to launch elevated HidHideCLI (Win32 error {err})."));
         }
 
+        if sei.h_process.is_null() {
+            let _ = std::fs::remove_file(&script_path);
+            return Err("Elevated installer process handle was not returned by Windows.".into());
+        }
         let mut exit_code: u32 = 0;
-        if !sei.h_process.is_null() {
-            unsafe {
-                WaitForSingleObject(sei.h_process, INFINITE);
-                GetExitCodeProcess(sei.h_process, &mut exit_code);
-                CloseHandle(sei.h_process);
-            }
+        unsafe {
+            WaitForSingleObject(sei.h_process, INFINITE);
+            GetExitCodeProcess(sei.h_process, &mut exit_code);
+            CloseHandle(sei.h_process);
         }
         let _ = std::fs::remove_file(&script_path);
         Ok(exit_code)

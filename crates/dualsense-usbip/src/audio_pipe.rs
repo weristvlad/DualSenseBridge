@@ -66,45 +66,80 @@ pub type OpusEncodeCallback = Box<dyn FnMut(&[f32; 960]) -> Option<[u8; 200]> + 
 pub struct BridgeAudioPipeline {
     haptics_in: Mutex<HapticsRing>,
     haptic_ready: Condvar,
-    speaker_in: Mutex<SpeakerQueue>,
+    speaker_enc: Mutex<SpeakerEncState>,
+    speaker_out: Mutex<SpeakerOutQueue>,
     mic_out: Mutex<VecDeque<i16>>,
     drop_counter: AtomicU64,
 }
 
-/// Normalized 16-tap Hann low-pass FIR kernel (`sum == 1.0`) for linear-phase 48 kHz -> 3 kHz (16:1) decimation.
-/// Attenuates >1.5 kHz road/gravel content cleanly without nonlinear peak-hold aliasing crackle.
-const HANN16: [f32; 16] = [
-    0.00120092, 0.01053315, 0.02777686, 0.05030685,
-    0.07469315, 0.09722314, 0.11446685, 0.12379908,
-    0.12379908, 0.11446685, 0.09722314, 0.07469315,
-    0.05030685, 0.02777686, 0.01053315, 0.00120092,
-];
+// 4th-order Butterworth LPF @ fc = 850 Hz, fs = 48,000 Hz (2 cascaded DF-II Transposed biquads).
+// Response: 10..400 Hz >= -0.01 dB, 850 Hz = -3.01 dB, 1.5 kHz Nyquist = -19.85 dB, 2.85 kHz = -42.40 dB.
+const BW_S1_B0: f32 = 2.9657501749e-3;
+const BW_S1_B1: f32 = 5.9315003499e-3;
+const BW_S1_B2: f32 = 2.9657501749e-3;
+const BW_S1_A1: f32 = -1.9066181031;
+const BW_S1_A2: f32 = 9.1848110384e-1;
+
+const BW_S2_B0: f32 = 2.8041138615e-3;
+const BW_S2_B1: f32 = 5.6082277229e-3;
+const BW_S2_B2: f32 = 2.8041138615e-3;
+const BW_S2_A1: f32 = -1.8027055336;
+const BW_S2_A2: f32 = 8.1392198901e-1;
+
+#[inline(always)]
+fn biquad_df2t(
+    x: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: &mut f32,
+    z2: &mut f32,
+) -> f32 {
+    let y = b0 * x + *z1;
+    *z1 = b1 * x - a1 * y + *z2;
+    *z2 = b2 * x - a2 * y;
+    y
+}
 
 struct HapticsRing {
     /// Interleaved stereo f32 samples resampled 16:1 to 3 kHz (Ch 3 & Ch 4 from USB)
-    /// using linear-phase 16-tap Hann anti-aliased decimation (zero high-freq VCM aliasing crackle).
+    /// via a shift-invariant 4th-order Butterworth IIR LPF (zero high-freq VCM aliasing crackle).
     samples_3khz: VecDeque<f32>,
     max_samples_3khz: usize,
     decim_phase: usize,
-    acc_l: f32,
-    acc_r: f32,
+    s1_z1_l: f32,
+    s1_z2_l: f32,
+    s1_z1_r: f32,
+    s1_z2_r: f32,
+    s2_z1_l: f32,
+    s2_z2_l: f32,
+    s2_z1_r: f32,
+    s2_z2_r: f32,
     primed: bool,
     last_audible: Option<Instant>,
     last_push: Option<Instant>,
     peak_meter: f32,
 }
 
-struct SpeakerQueue {
+struct SpeakerEncState {
     /// Accumulates 512 stereo frames (1024 floats) at 48 kHz before sinc-resampling to 480 & Opus encoding.
+    /// Kept in a separate mutex from `SpeakerOutQueue` so `bt_audio_streamer_loop` NEVER blocks on Opus encoding!
     accum: [f32; 1024],
     accum_pos: usize,
     block_above_cnt: usize,
     block_peak: f32,
     resampler: SincResampler512To480,
     encoder: Option<OpusEncodeCallback>,
+    fade_gain: f32,
+    last_audible: Option<Instant>,
+}
+
+struct SpeakerOutQueue {
+    has_encoder: bool,
     encoded_frames: VecDeque<[u8; 200]>,
     primed: bool,
-    fade_gain: f32,
     last_audible: Option<Instant>,
 }
 
@@ -113,29 +148,40 @@ impl BridgeAudioPipeline {
         // 3 kHz = 3 stereo frames/ms -> * 2 floats/frame = 6 floats/ms
         // Floor at 160 stereo frames (53.3 ms) so 96-sample double-frame priming + USB bursts never drop frames!
         let max_frames_3khz = (max_latency_ms.clamp(20, 200) * 3).max(160);
+        let has_encoder = opus_encoder.is_some();
         Self {
             haptics_in: Mutex::new(HapticsRing {
                 samples_3khz: VecDeque::with_capacity(max_frames_3khz * 2),
                 max_samples_3khz: max_frames_3khz * 2,
                 decim_phase: 0,
-                acc_l: 0.0,
-                acc_r: 0.0,
+                s1_z1_l: 0.0,
+                s1_z2_l: 0.0,
+                s1_z1_r: 0.0,
+                s1_z2_r: 0.0,
+                s2_z1_l: 0.0,
+                s2_z2_l: 0.0,
+                s2_z1_r: 0.0,
+                s2_z2_r: 0.0,
                 primed: false,
                 last_audible: None,
                 last_push: None,
                 peak_meter: 0.0,
             }),
             haptic_ready: Condvar::new(),
-            speaker_in: Mutex::new(SpeakerQueue {
+            speaker_enc: Mutex::new(SpeakerEncState {
                 accum: [0.0; 1024],
                 accum_pos: 0,
                 block_above_cnt: 0,
                 block_peak: 0.0,
                 resampler: SincResampler512To480::new(),
                 encoder: opus_encoder,
+                fade_gain: 0.0,
+                last_audible: None,
+            }),
+            speaker_out: Mutex::new(SpeakerOutQueue {
+                has_encoder,
                 encoded_frames: VecDeque::with_capacity(6),
                 primed: false,
-                fade_gain: 0.0,
                 last_audible: None,
             }),
             mic_out: Mutex::new(VecDeque::with_capacity(9600)),
@@ -151,19 +197,54 @@ impl BridgeAudioPipeline {
         self.haptic_ready.notify_all();
     }
 
-    /// Blocks cleanly until at least `needed_stereo` 3 kHz stereo frames are ready or `timeout` elapses.
-    /// Returns the number of stereo 3 kHz samples currently buffered.
+    /// Blocks cleanly in a deadline loop until at least `needed_stereo` 3 kHz stereo frames are ready
+    /// or `timeout` elapses (prevents spurious early wakeups).
     pub fn wait_haptic_ready(&self, needed_stereo: usize, timeout: Duration) -> usize {
-        let Ok(guard) = self.haptics_in.lock() else {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.haptics_in.lock() else {
             return 0;
         };
-        let avail = guard.samples_3khz.len() / 2;
-        if avail >= needed_stereo {
-            return avail;
+        loop {
+            let avail = guard.samples_3khz.len() / 2;
+            if avail >= needed_stereo {
+                return avail;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return avail;
+            };
+            if rem.is_zero() {
+                return avail;
+            }
+            guard = match self.haptic_ready.wait_timeout(guard, rem) {
+                Ok((g, res)) => {
+                    if res.timed_out() {
+                        return g.samples_3khz.len() / 2;
+                    }
+                    g
+                }
+                Err(_) => return 0,
+            };
         }
-        match self.haptic_ready.wait_timeout(guard, timeout) {
-            Ok((g, _)) => g.samples_3khz.len() / 2,
-            Err(_) => 0,
+    }
+
+    pub fn is_haptics_primed(&self) -> bool {
+        self.haptics_in
+            .lock()
+            .map(|h| h.primed)
+            .unwrap_or(false)
+    }
+
+    /// Trims excess idle silence frames without bumping `drop_counter` so paused streams never accumulate 60 ms lag.
+    pub fn trim_haptics_to(&self, max_stereo: usize) {
+        if let Ok(mut h) = self.haptics_in.lock() {
+            let target_floats = max_stereo * 2;
+            while h.samples_3khz.len() > target_floats {
+                h.samples_3khz.pop_front();
+                h.samples_3khz.pop_front();
+            }
+            if h.samples_3khz.is_empty() {
+                h.primed = false;
+            }
         }
     }
 
@@ -174,22 +255,28 @@ impl BridgeAudioPipeline {
     }
 
     pub fn has_opus_encoder(&self) -> bool {
-        self.speaker_in
+        self.speaker_out
             .lock()
-            .map(|s| s.encoder.is_some())
+            .map(|s| s.has_encoder)
             .unwrap_or(false)
     }
 
     /// Ingests one 1-ms (or N-frame) USB 4-channel 16-bit 48 kHz PCM packet (`[spkL, spkR, hapL, hapR]`).
     pub fn push_usb_4ch_pcm(&self, bytes: &[u8], speaker_enabled: bool) {
+        self.push_usb_4ch_pcm_ex(bytes, speaker_enabled, true);
+    }
+
+    /// Ingests 4-channel 48 kHz PCM with explicit `mute_amp_when_silent` control for speaker gating.
+    pub fn push_usb_4ch_pcm_ex(&self, bytes: &[u8], speaker_enabled: bool, mute_amp_when_silent: bool) {
         let frames = bytes.len() / 8;
         if frames == 0 {
             return;
         }
         let now = Instant::now();
 
-        // 1. Haptics path (Channels 3 & 4 -> 3 kHz Voice Coil Actuators, linear-phase 16-tap Hann decimation)
-        if let Ok(mut h) = self.haptics_in.lock() {
+        // 1. Haptics path (Channels 3 & 4 -> 3 kHz Voice Coil Actuators via 4th-order Butterworth IIR LPF)
+        if let Ok(mut h_guard) = self.haptics_in.lock() {
+            let h = &mut *h_guard;
             let mut audible = false;
             let mut block_peak: f32 = 0.0;
             for i in 0..frames {
@@ -203,20 +290,52 @@ impl BridgeAudioPipeline {
                 }
                 block_peak = block_peak.max(al).max(ar);
 
-                let w = HANN16[h.decim_phase];
-                h.acc_l += hl * w;
-                h.acc_r += hr * w;
+                let y1_l = biquad_df2t(
+                    hl,
+                    BW_S1_B0,
+                    BW_S1_B1,
+                    BW_S1_B2,
+                    BW_S1_A1,
+                    BW_S1_A2,
+                    &mut h.s1_z1_l,
+                    &mut h.s1_z2_l,
+                );
+                let y2_l = biquad_df2t(
+                    y1_l,
+                    BW_S2_B0,
+                    BW_S2_B1,
+                    BW_S2_B2,
+                    BW_S2_A1,
+                    BW_S2_A2,
+                    &mut h.s2_z1_l,
+                    &mut h.s2_z2_l,
+                );
+                let y1_r = biquad_df2t(
+                    hr,
+                    BW_S1_B0,
+                    BW_S1_B1,
+                    BW_S1_B2,
+                    BW_S1_A1,
+                    BW_S1_A2,
+                    &mut h.s1_z1_r,
+                    &mut h.s1_z2_r,
+                );
+                let y2_r = biquad_df2t(
+                    y1_r,
+                    BW_S2_B0,
+                    BW_S2_B1,
+                    BW_S2_B2,
+                    BW_S2_A1,
+                    BW_S2_A2,
+                    &mut h.s2_z1_r,
+                    &mut h.s2_z2_r,
+                );
 
                 h.decim_phase += 1;
                 if h.decim_phase == 16 {
-                    let out_l = h.acc_l;
-                    let out_r = h.acc_r;
-                    h.samples_3khz.push_back(out_l);
-                    h.samples_3khz.push_back(out_r);
-
+                    h.samples_3khz.push_back(y2_l.clamp(-1.0, 1.0));
+                    h.samples_3khz.push_back(y2_r.clamp(-1.0, 1.0));
                     h.decim_phase = 0;
-                    h.acc_l = 0.0;
-                    h.acc_r = 0.0;
                 }
             }
             h.last_push = Some(now);
@@ -241,7 +360,12 @@ impl BridgeAudioPipeline {
 
         // 2. Speaker / 3.5mm Headphone path (Channels 1 & 2 -> 16-tap Sinc 512->480 -> 200B CELT Opus)
         if speaker_enabled {
-            if let Ok(mut s) = self.speaker_in.lock() {
+            let mut produced_pkts: [Option<[u8; 200]>; 4] = [None; 4];
+            let mut produced_cnt = 0usize;
+            let mut cleared = false;
+            let mut saw_audible = false;
+
+            if let Ok(mut s) = self.speaker_enc.lock() {
                 if s.encoder.is_none() {
                     return;
                 }
@@ -266,26 +390,30 @@ impl BridgeAudioPipeline {
                         s.block_peak = 0.0;
                         if block_audible {
                             s.last_audible = Some(now);
+                            saw_audible = true;
                         }
                         let elapsed = s.last_audible.map(|t| now.duration_since(t));
-                        let keep_encoding = elapsed
-                            .map(|d| d < Duration::from_millis(650))
-                            .unwrap_or(false);
+                        let keep_encoding = !mute_amp_when_silent
+                            || elapsed
+                                .map(|d| d < Duration::from_millis(650))
+                                .unwrap_or(false);
                         if !keep_encoding {
-                            s.encoded_frames.clear();
                             s.resampler.reset();
-                            s.primed = false;
                             s.fade_gain = 0.0;
+                            cleared = true;
+                            produced_cnt = 0;
                             continue;
                         }
+                        cleared = false;
                         let mut out_480 = [0.0f32; 960];
                         let accum_copy = s.accum;
                         s.resampler.process(&accum_copy, &mut out_480);
 
                         // Ramp smoothly over ~4 ms (192 frames) so amp unmute / mute edges never click!
-                        let target_gain = if elapsed
-                            .map(|d| d < Duration::from_millis(450))
-                            .unwrap_or(false)
+                        let target_gain = if !mute_amp_when_silent
+                            || elapsed
+                                .map(|d| d < Duration::from_millis(450))
+                                .unwrap_or(false)
                         {
                             1.0f32
                         } else {
@@ -310,20 +438,57 @@ impl BridgeAudioPipeline {
 
                         if let Some(ref mut enc) = s.encoder {
                             if let Some(pkt) = enc(&out_480) {
-                                s.encoded_frames.push_back(pkt);
-                                let mut dropped_s = false;
-                                while s.encoded_frames.len() > 6 {
-                                    s.encoded_frames.pop_front();
-                                    dropped_s = true;
-                                }
-                                if dropped_s {
-                                    self.drop_counter.fetch_add(1, Ordering::Relaxed);
+                                if produced_cnt < produced_pkts.len() {
+                                    produced_pkts[produced_cnt] = Some(pkt);
+                                    produced_cnt += 1;
                                 }
                             }
                         }
                     }
                 }
             }
+
+            if (saw_audible || cleared || produced_cnt > 0) && self.speaker_out.lock().is_ok() {
+                if let Ok(mut out) = self.speaker_out.lock() {
+                    if saw_audible {
+                        out.last_audible = Some(now);
+                    }
+                    if cleared {
+                        out.encoded_frames.clear();
+                        out.primed = false;
+                    }
+                    let mut dropped_s = false;
+                    for slot in produced_pkts.iter().take(produced_cnt) {
+                        if let Some(pkt) = *slot {
+                            out.encoded_frames.push_back(pkt);
+                            while out.encoded_frames.len() > 6 {
+                                out.encoded_frames.pop_front();
+                                dropped_s = true;
+                            }
+                        }
+                    }
+                    if dropped_s {
+                        self.drop_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn clear_speaker(&self) {
+        if let Ok(mut enc) = self.speaker_enc.lock() {
+            enc.accum.fill(0.0);
+            enc.accum_pos = 0;
+            enc.block_above_cnt = 0;
+            enc.block_peak = 0.0;
+            enc.resampler.reset();
+            enc.fade_gain = 0.0;
+            enc.last_audible = None;
+        }
+        if let Ok(mut out) = self.speaker_out.lock() {
+            out.encoded_frames.clear();
+            out.primed = false;
+            out.last_audible = None;
         }
     }
 
@@ -339,7 +504,7 @@ impl BridgeAudioPipeline {
 
     /// True if real speaker/headphone audio arrived within the last `window`.
     pub fn is_speaker_active(&self, window: Duration) -> bool {
-        self.speaker_in
+        self.speaker_out
             .lock()
             .ok()
             .and_then(|s| s.last_audible)
@@ -407,18 +572,19 @@ impl BridgeAudioPipeline {
         (out, has_signal)
     }
 
-    /// Pops `frames_64_count` (1 or 2) complete 64-byte haptic frames ONLY when enough samples are buffered
-    /// (preventing partial-buffer zero-padding holes inside footsteps!), unless `allow_short_flush` is true
-    /// (e.g. when USB audio paused >25 ms and we want to drain the tail cleanly).
+    /// Pops `frames_64_count` (1 or 2) complete 64-byte haptic frames into a stack array (`[i8; 128], len_bytes, has_signal`)
+    /// using an explicit `prime_target_stereo` cushion so 1-frame fallbacks cannot prematurely prime double-frame streams!
     pub fn pop_haptic_frames_if_ready(
         &self,
         frames_64_count: usize,
+        prime_target_stereo: usize,
         gain: f32,
         footstep_boost: bool,
         allow_short_flush: bool,
-    ) -> Option<(Vec<i8>, bool)> {
+    ) -> Option<([i8; 128], usize, bool)> {
         let count = frames_64_count.clamp(1, 2);
         let needed_stereo = count * 32;
+        let prime_need = prime_target_stereo.max(needed_stereo);
         let g = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
 
         let Ok(mut h) = self.haptics_in.lock() else {
@@ -431,9 +597,7 @@ impl BridgeAudioPipeline {
             .map(|t| t.elapsed() >= Duration::from_millis(25))
             .unwrap_or(true);
         if !h.primed {
-            // 1-frame (32 stereo = 10.67 ms) elastic priming cushion eliminates USB-vs-BT beat underruns
-            // during continuous road vibration while still flushing standalone short taps immediately.
-            if avail_stereo < needed_stereo + 32 {
+            if avail_stereo < prime_need {
                 if !(allow_short_flush && usb_stalled && avail_stereo > 0) {
                     return None;
                 }
@@ -447,7 +611,7 @@ impl BridgeAudioPipeline {
             h.primed = false;
         }
 
-        let mut out = vec![0i8; count * 64];
+        let mut out = [0i8; 128];
         let mut has_signal = false;
         for f in 0..needed_stereo {
             let sl = h.samples_3khz.pop_front().unwrap_or(0.0);
@@ -463,11 +627,26 @@ impl BridgeAudioPipeline {
             out[f * 2] = il;
             out[f * 2 + 1] = ir;
         }
-        Some((out, has_signal))
+        Some((out, count * 64, has_signal))
+    }
+
+    /// Single-lock snapshot for `bt_audio_streamer_loop`: `(has_opus, opus_ready, opus_primed, active_450ms)`.
+    pub fn speaker_snapshot(&self) -> (bool, usize, bool, bool) {
+        self.speaker_out
+            .lock()
+            .ok()
+            .map(|s| {
+                let active_450 = s
+                    .last_audible
+                    .map(|t| t.elapsed() < Duration::from_millis(450))
+                    .unwrap_or(false);
+                (s.has_encoder, s.encoded_frames.len(), s.primed, active_450)
+            })
+            .unwrap_or((false, 0, false, false))
     }
 
     pub fn opus_frames_ready(&self) -> usize {
-        self.speaker_in
+        self.speaker_out
             .lock()
             .ok()
             .map(|s| s.encoded_frames.len())
@@ -475,34 +654,40 @@ impl BridgeAudioPipeline {
     }
 
     pub fn is_opus_primed(&self) -> bool {
-        self.speaker_in
+        self.speaker_out
             .lock()
             .ok()
             .map(|s| s.primed)
             .unwrap_or(false)
     }
 
-    /// Takes `count` consecutive 200-byte CELT Opus frames (1 for `0x36`, 2 for `0x39`), or `None` if silent/unprimed.
-    /// Keeps a 1-frame jitter cushion (`prime_target = (count + 1).clamp(2, 3)`) to eliminate 10 ms USB vs 10.67 ms Opus beat-frequency underruns.
-    pub fn take_opus_frames(&self, count: usize) -> Option<Vec<u8>> {
-        let mut s = self.speaker_in.lock().ok()?;
+    /// Takes `count` consecutive 200-byte CELT Opus frames into a stack array (`([u8; 400], len_bytes)`).
+    /// Avoids dropping `primed` back to a 3-frame wait on a 1 ms jitter miss while speaker audio is active.
+    pub fn take_opus_frames(&self, count: usize) -> Option<([u8; 400], usize)> {
+        let mut s = self.speaker_out.lock().ok()?;
         let prime_target = (count + 1).clamp(2, 3);
         if !s.primed && s.encoded_frames.len() < prime_target {
             return None;
         }
-        let take_n = s.encoded_frames.len().min(count);
-        if take_n == 0 {
-            s.primed = false;
+        let actively_streaming = s
+            .last_audible
+            .map(|t| t.elapsed() < Duration::from_millis(450))
+            .unwrap_or(false);
+        let req = count.clamp(1, 2);
+        if s.encoded_frames.len() < req {
+            if s.encoded_frames.is_empty() && !actively_streaming {
+                s.primed = false;
+            }
             return None;
         }
         s.primed = true;
-        let mut out = Vec::with_capacity(take_n * 200);
-        for _ in 0..take_n {
+        let mut out = [0u8; 400];
+        for i in 0..req {
             if let Some(frame) = s.encoded_frames.pop_front() {
-                out.extend_from_slice(&frame);
+                out[i * 200..(i + 1) * 200].copy_from_slice(&frame);
             }
         }
-        Some(out)
+        Some((out, req * 200))
     }
 
     /// Pushes decoded 48 kHz mono mic PCM samples from BT `0xD4` Opus frames into the USB mic ring.
@@ -539,24 +724,20 @@ impl BridgeAudioPipeline {
         if let Ok(mut h) = self.haptics_in.lock() {
             h.samples_3khz.clear();
             h.decim_phase = 0;
-            h.acc_l = 0.0;
-            h.acc_r = 0.0;
+            h.s1_z1_l = 0.0;
+            h.s1_z2_l = 0.0;
+            h.s1_z1_r = 0.0;
+            h.s1_z2_r = 0.0;
+            h.s2_z1_l = 0.0;
+            h.s2_z2_l = 0.0;
+            h.s2_z1_r = 0.0;
+            h.s2_z2_r = 0.0;
             h.primed = false;
             h.peak_meter = 0.0;
             h.last_audible = None;
             h.last_push = None;
         }
-        if let Ok(mut s) = self.speaker_in.lock() {
-            s.accum.fill(0.0);
-            s.accum_pos = 0;
-            s.block_above_cnt = 0;
-            s.block_peak = 0.0;
-            s.resampler.reset();
-            s.encoded_frames.clear();
-            s.primed = false;
-            s.fade_gain = 0.0;
-            s.last_audible = None;
-        }
+        self.clear_speaker();
         if let Ok(mut m) = self.mic_out.lock() {
             m.clear();
         }
@@ -626,12 +807,23 @@ impl BtProtocolState {
         opts: &BridgeAudioOptions,
         battery_percent: u8,
     ) -> [u8; 78] {
-        self.build_bt_0x31_from_usb_guarded(usb_0x02, opts, battery_percent, false, false, false, false)
+        self.build_bt_0x31_from_usb_guarded(
+            usb_0x02,
+            opts,
+            battery_percent,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
     }
 
     /// Full 63-byte `SetStateData` USB `0x02` -> BT `0x31` conversion (preserving Edge bytes `48..63`
     /// like `DS5Dongle`), active-HD-haptics guard against classic-rumble takeover,
-    /// and strict speaker mute / overdrive clamping so vibrations never crackle the speaker!
+    /// and strict speaker mute / MicMute / HeadphoneMute preservation!
+    #[allow(clippy::too_many_arguments)]
     pub fn build_bt_0x31_from_usb_guarded(
         &mut self,
         usb_0x02: &[u8],
@@ -641,6 +833,8 @@ impl BtProtocolState {
         real_haptics_signal: bool,
         force_mute_speaker: bool,
         headphones_plugged: bool,
+        mic_muted_hw: bool,
+        mute_headphones: bool,
     ) -> [u8; 78] {
         let usb_patched = patch_usb_output_0x02_ext(
             usb_0x02,
@@ -650,6 +844,8 @@ impl BtProtocolState {
             real_haptics_signal,
             force_mute_speaker,
             headphones_plugged,
+            mic_muted_hw,
+            mute_headphones,
         );
         let mut pkt = [0u8; 78];
         pkt[0] = 0x31;
@@ -671,17 +867,45 @@ impl BtProtocolState {
         hap_64: &[i8; 64],
         opus_200: Option<&[u8; 200]>,
     ) -> [u8; 398] {
+        self.build_bt_0x36_embedded_usb_state_full(
+            usb_0x02,
+            opts,
+            battery_percent,
+            headphones,
+            !opts.speaker_enabled || opus_200.is_none(),
+            false,
+            false,
+            opts.bt_buffer_length,
+            hap_64,
+            opus_200,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_bt_0x36_embedded_usb_state_full(
+        &mut self,
+        usb_0x02: &[u8],
+        opts: &BridgeAudioOptions,
+        battery_percent: u8,
+        headphones: bool,
+        force_mute_speaker: bool,
+        mic_muted_hw: bool,
+        mute_headphones: bool,
+        buf_len: u8,
+        hap_64: &[i8; 64],
+        opus_200: Option<&[u8; 200]>,
+    ) -> [u8; 398] {
         let full = patch_usb_output_0x02_ext(
             usb_0x02,
             opts,
             battery_percent,
             true,
             true,
-            !opts.speaker_enabled || opus_200.is_none(),
+            force_mute_speaker,
             headphones,
+            mic_muted_hw,
+            mute_headphones,
         );
-        let mut usb_patched = [0u8; 63];
-        usb_patched.copy_from_slice(&full[..63]);
         let seq = self.next_seq();
         // Consistent pre-increment across ALL audio/haptics builders (0x32, 0x36, 0x39)
         // so transitions never jump +4 or repeat delta=0!
@@ -690,10 +914,10 @@ impl BtProtocolState {
         bt_build_audio_0x36_with_state(
             seq,
             ctr,
-            opts.bt_buffer_length,
+            buf_len,
             headphones,
             opts.mic_duplex_enabled,
-            &usb_patched,
+            &full,
             hap_64,
             opus_200,
         )
@@ -742,7 +966,7 @@ impl BtProtocolState {
 
     /// Builds a `0x31` speaker/headphone volume + mute packet synced from Windows UAC Feature Unit 2.
     pub fn build_bt_volume_0x31(&mut self, spk_vol_0_100: u8, muted: bool) -> [u8; 78] {
-        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, false, false, true)
+        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, false, muted, true)
     }
 
     /// Extended volume/mute `0x31` builder that preserves hardware `MicMute` (bit 4 of `c[9]`) so
@@ -754,19 +978,19 @@ impl BtProtocolState {
         mic_muted: bool,
         include_volume: bool,
     ) -> [u8; 78] {
-        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, mic_muted, false, include_volume)
+        self.build_bt_volume_0x31_full(spk_vol_0_100, muted, mic_muted, muted, include_volume)
     }
 
-    /// Full volume/mute `0x31` builder with headphone-jack awareness:
+    /// Full volume/mute `0x31` builder with explicit headphone mute control:
     /// - Scales 3.5 mm headphone gain to full DualSense range (`0..=127`)
     /// - Maps speaker volume above DualSense's audible floor (`0` or `0x3D..=0x64`)
-    /// - Avoids toggling `HeadphoneMute` (`0x40`) during silent speaker auto-mute when 3.5 mm headphones are plugged in.
+    /// - Never clicks or mutes 3.5 mm headphones unless `mute_headphones` is explicitly true!
     pub fn build_bt_volume_0x31_full(
         &mut self,
         spk_vol_0_100: u8,
-        muted: bool,
+        mute_speaker: bool,
         mic_muted: bool,
-        headphones_plugged: bool,
+        mute_headphones: bool,
         include_volume: bool,
     ) -> [u8; 78] {
         let mut pkt = [0u8; 78];
@@ -785,15 +1009,8 @@ impl BtProtocolState {
             };
         }
         c[1] = 0x02; // AllowAudioMute
-        let audio_mute_bits = if muted {
-            if headphones_plugged && !include_volume {
-                0x20 // SpeakerMute only (prevents 3.5 mm headphone relay click)
-            } else {
-                0x60 // SpeakerMute | HeadphoneMute
-            }
-        } else {
-            0x00
-        };
+        let audio_mute_bits =
+            (if mute_speaker { 0x20 } else { 0x00 }) | (if mute_headphones { 0x40 } else { 0x00 });
         c[9] = audio_mute_bits | (if mic_muted { 0x10 } else { 0x00 });
         fill_crc(SEED_BT_OUTPUT, &mut pkt);
         pkt
@@ -849,15 +1066,25 @@ pub fn patch_usb_output_0x02(
     opts: &BridgeAudioOptions,
     battery_percent: u8,
 ) -> [u8; 63] {
-    let full =
-        patch_usb_output_0x02_ext(usb_0x02, opts, battery_percent, false, false, false, false);
+    let full = patch_usb_output_0x02_ext(
+        usb_0x02,
+        opts,
+        battery_percent,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
     let mut out = [0u8; 63];
     out.copy_from_slice(&full[..63]);
     out
 }
 
 /// Full 64-byte USB Output Report `0x02` patcher (1B report ID + 63B `SetStateData` for DS5 & Edge),
-/// with active-HD-haptics guard, PS5 speaker overdrive clamping (`<= 0x64`), and strict speaker mute enforcement.
+/// with active-HD-haptics guard, PS5 speaker overdrive clamping (`<= 0x64`), and safe Mic/HP mute preservation.
+#[allow(clippy::too_many_arguments)]
 pub fn patch_usb_output_0x02_ext(
     usb_0x02: &[u8],
     opts: &BridgeAudioOptions,
@@ -866,12 +1093,15 @@ pub fn patch_usb_output_0x02_ext(
     real_haptics_signal: bool,
     force_mute_speaker: bool,
     headphones_plugged: bool,
+    mic_muted_hw: bool,
+    mute_headphones: bool,
 ) -> [u8; 64] {
     let mut out = [0u8; 64];
     out[0] = 0x02;
     let copy_len = usb_0x02.len().min(64);
     out[..copy_len].copy_from_slice(&usb_0x02[..copy_len]);
     let c = &mut out[1..48];
+    let orig_touched_audio = (c[1] & 0x02) != 0 || (c[0] & 0x20) != 0;
 
     // Protect live 3 kHz VCM HD haptics from classic-rumble takeover (`UseRumbleNotHaptics`):
     // - While real Ch 3/4 haptics energy is flowing, NEVER let a classic rumble poll mute VCM audio!
@@ -889,13 +1119,22 @@ pub fn patch_usb_output_0x02_ext(
         c[5] = c[5].min(0x64);
     }
 
-    // Enforce SpeakerMute (`0x20`) whenever speaker is disabled, muted, or silent (without touching HeadphoneMute `0x40`!)
-    if !opts.speaker_enabled || force_mute_speaker {
+    // Enforce SpeakerMute only when speaker is disabled or the incoming packet touched audio flags
+    // (avoids overwriting PowerSaveControl on every trigger/LED poll and preserves MicMute + HeadphoneMute!).
+    if !opts.speaker_enabled || (force_mute_speaker && orig_touched_audio) {
         c[1] |= 0x02; // AllowAudioMute
-        c[9] |= 0x20; // SpeakerMute (keep 0x40 HeadphoneMute untouched!)
+        c[9] |= 0x20; // SpeakerMute
         if !opts.speaker_enabled && !headphones_plugged {
             c[0] |= 0x20; // AllowSpeakerVolume
             c[5] = 0;     // Zero speaker hardware gain so games can never unmute/crackle it!
+        }
+    }
+    if (c[1] & 0x02) != 0 {
+        if mic_muted_hw {
+            c[9] |= 0x10; // Preserve hardware MicMute
+        }
+        if mute_headphones {
+            c[9] |= 0x40; // Preserve HeadphoneMute
         }
     }
 

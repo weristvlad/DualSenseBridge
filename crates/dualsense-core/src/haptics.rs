@@ -123,7 +123,7 @@ pub fn bt_build_audio_0x36_with_state(
     buf_len: u8,
     headphones: bool,
     mic_enabled: bool,
-    state_usb_63: &[u8; 63],
+    state_usb_64: &[u8; 64],
     hap_64: &[i8; 64],
     opus_200: Option<&[u8; 200]>,
 ) -> [u8; REPORT_BT_0X36_SIZE] {
@@ -143,11 +143,10 @@ pub fn bt_build_audio_0x36_with_state(
     pkt[5..10].fill(buf_len);
     pkt[10] = pkt_counter;
 
-    // Sub-packet 0x90 (SetStateData, 63 bytes payload: USB output common payload bytes 1..63 + 0)
+    // Sub-packet 0x90 (SetStateData, full 63 bytes payload including DualSense Edge byte 63)
     pkt[11] = 0x90;
     pkt[12] = 63;
-    pkt[13..75].copy_from_slice(&state_usb_63[1..63]);
-    pkt[75] = 0;
+    pkt[13..76].copy_from_slice(&state_usb_64[1..64]);
 
     // Sub-packet 0x92 (1 frame = 64 bytes @ 3 kHz stereo int8 HD haptics)
     pkt[76] = 0x92;

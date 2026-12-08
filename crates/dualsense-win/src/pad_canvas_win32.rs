@@ -617,6 +617,7 @@ mod imp {
         connected: bool,
         lang: Lang,
         dpi: u32,
+        has_drawn: bool,
         font_label: Hfont,
         font_value: Hfont,
         font_big: Hfont,
@@ -687,6 +688,7 @@ mod imp {
                 connected: false,
                 lang,
                 dpi,
+                has_drawn: false,
                 font_label,
                 font_value,
                 font_big,
@@ -699,15 +701,16 @@ mod imp {
                 return;
             }
             self.dpi = dpi;
-            unsafe {
-                DeleteObject(self.font_label);
-                DeleteObject(self.font_value);
-                DeleteObject(self.font_big);
-            }
+            self.has_drawn = false;
             let (fl, fv, fb) = Self::make_fonts(dpi);
-            self.font_label = fl;
-            self.font_value = fv;
-            self.font_big = fb;
+            let old_l = std::mem::replace(&mut self.font_label, fl);
+            let old_v = std::mem::replace(&mut self.font_value, fv);
+            let old_b = std::mem::replace(&mut self.font_big, fb);
+            unsafe {
+                DeleteObject(old_l);
+                DeleteObject(old_v);
+                DeleteObject(old_b);
+            }
         }
     }
 
@@ -1250,7 +1253,11 @@ mod imp {
             DT_LEFT | DT_SINGLELINE,
         );
         let l2_txt = if l2_force {
-            format!("{l2_pct}% FORCE")
+            if st.lang == Lang::Ru {
+                format!("{l2_pct}% УПОР")
+            } else {
+                format!("{l2_pct}% FORCE")
+            }
         } else {
             format!("{l2_pct}%")
         };
@@ -1308,7 +1315,11 @@ mod imp {
             DT_RIGHT | DT_SINGLELINE,
         );
         let r2_txt = if r2_force {
-            format!("{r2_pct}% FORCE")
+            if st.lang == Lang::Ru {
+                format!("{r2_pct}% УПОР")
+            } else {
+                format!("{r2_pct}% FORCE")
+            }
         } else {
             format!("{r2_pct}%")
         };
@@ -1356,7 +1367,13 @@ mod imp {
         // Bottom live pressed-button readout (format_pressed_buttons already includes Touch1/Touch2!)
         let readout = if st.connected {
             let prefix = if st.lang == Lang::Ru { "Нажато" } else { "Pressed" };
-            format!("{prefix}: {}", format_pressed_buttons(inp))
+            let btns = format_pressed_buttons(inp);
+            let btns_loc = if st.lang == Lang::Ru && btns == "None" {
+                "Нет"
+            } else {
+                btns.as_str()
+            };
+            format!("{prefix}: {btns_loc}")
         } else {
             strings(st.lang).canvas_idle_hint.to_string()
         };
@@ -1477,6 +1494,27 @@ mod imp {
         hwnd
     }
 
+    fn canvas_visual_eq(a: &DualSenseInput, b: &DualSenseInput) -> bool {
+        a.lx == b.lx
+            && a.ly == b.ly
+            && a.rx == b.rx
+            && a.ry == b.ry
+            && a.l2 == b.l2
+            && a.r2 == b.r2
+            && a.dpad == b.dpad
+            && a.buttons == b.buttons
+            && a.l2_force_status == b.l2_force_status
+            && a.r2_force_status == b.r2_force_status
+            && a.l2_active_effect == b.l2_active_effect
+            && a.r2_active_effect == b.r2_active_effect
+            && a.touch[0].active == b.touch[0].active
+            && a.touch[0].x == b.touch[0].x
+            && a.touch[0].y == b.touch[0].y
+            && a.touch[1].active == b.touch[1].active
+            && a.touch[1].x == b.touch[1].x
+            && a.touch[1].y == b.touch[1].y
+    }
+
     pub unsafe fn update_pad_canvas(
         hwnd: Hwnd,
         input: DualSenseInput,
@@ -1488,9 +1526,17 @@ mod imp {
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CanvasState;
         if let Some(st) = ptr.as_mut() {
+            if st.has_drawn
+                && st.connected == connected
+                && st.lang == lang
+                && canvas_visual_eq(&st.input, &input)
+            {
+                return;
+            }
             st.input = input;
             st.connected = connected;
             st.lang = lang;
+            st.has_drawn = true;
             InvalidateRect(hwnd, null(), 0);
         }
     }

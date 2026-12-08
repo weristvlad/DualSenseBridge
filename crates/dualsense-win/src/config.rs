@@ -203,8 +203,45 @@ impl BridgeSettings {
         let mut lb_g = 140u8;
         let mut lb_b = 255u8;
 
-        for raw_line in text.lines() {
-            let line = raw_line.trim().trim_end_matches(',');
+        let clean = text
+            .trim_start_matches('\u{FEFF}')
+            .trim()
+            .trim_start_matches('{')
+            .trim_end_matches('}');
+        let mut entries: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in clean.chars() {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                cur.push(ch);
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+                continue;
+            }
+            if !in_quotes && (ch == ',' || ch == '\n' || ch == '\r') {
+                if !cur.trim().is_empty() {
+                    entries.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.trim().is_empty() {
+            entries.push(cur);
+        }
+
+        for entry in entries {
+            let line = entry.trim();
             let Some((k_raw, v_raw)) = line.split_once(':') else {
                 continue;
             };
@@ -274,5 +311,14 @@ mod tests {
         let json = s.to_json();
         let parsed = BridgeSettings::from_json(&json);
         assert_eq!(s, parsed);
+
+        let single_line = format!(
+            "\u{FEFF}{}",
+            json.lines()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(s, BridgeSettings::from_json(&single_line));
     }
 }

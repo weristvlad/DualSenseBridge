@@ -52,8 +52,8 @@ mod imp {
         create_pad_canvas, set_pad_canvas_dpi, shutdown_gdiplus, update_pad_canvas,
     };
     use crate::updater::{
-        check_for_updates, download_and_launch_installer, open_url_in_browser, ReleaseInfo,
-        UpdateCheckOutcome, APP_VERSION,
+        check_for_updates, download_and_launch_installer, open_url_in_browser, DownloadStage,
+        ReleaseInfo, UpdateCheckOutcome, APP_VERSION,
     };
     use crate::win_system::{set_start_with_windows, DriverInstallOutcome};
 
@@ -115,6 +115,7 @@ mod imp {
     const WM_APP_UPDATE_DL_DONE: u32 = WM_APP + 5;
     const WM_APP_DRIVER_DONE: u32 = WM_APP + 6;
     const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 7;
+    const WM_APP_ACTION_DONE: u32 = WM_APP + 8;
 
     const NIN_SELECT: u32 = 0x0400;
     const NIN_KEYSELECT: u32 = 0x0401;
@@ -137,6 +138,8 @@ mod imp {
     const TB_ENDTRACK: u16 = 8;
     const PBM_SETRANGE32: u32 = 0x0406;
     const PBM_SETPOS: u32 = 0x0402;
+    const PBM_SETBARCOLOR: u32 = 0x0409;
+    const PBM_SETBKCOLOR: u32 = 0x2001;
 
     const SW_HIDE: i32 = 0;
     const SW_SHOWNORMAL: i32 = 1;
@@ -149,6 +152,7 @@ mod imp {
     const IDC_ARROW: usize = 32512;
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTCOLOR: u32 = 0x0000;
+    const LR_SHARED: u32 = 0x8000;
     const SM_CXSMICON: i32 = 49;
     const SM_CYSMICON: i32 = 50;
     const SM_CXICON: i32 = 11;
@@ -413,7 +417,6 @@ mod imp {
             cy: i32,
             fuLoad: u32,
         ) -> Hicon;
-        fn DestroyIcon(hicon: Hicon) -> i32;
         fn GetSystemMetrics(nIndex: i32) -> i32;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(hMenu: Hmenu, flags: u32, id: usize, text: *const u16) -> i32;
@@ -576,10 +579,27 @@ mod imp {
         font: FontKind,
     }
 
+    #[derive(Clone, Copy)]
+    enum MainAction {
+        Cloak,
+        Uncloak,
+        Reattach,
+        RecheckBt,
+        PowerOff,
+    }
+
+    struct UpdateProgress {
+        pct: u8,
+        stage: DownloadStage,
+        downloaded: u64,
+        total: u64,
+        version: String,
+    }
+
     struct AsyncInbox {
         update_check: Option<(bool, Result<UpdateCheckOutcome, String>)>,
         update_dl: Option<Result<String, String>>,
-        update_progress: Option<(u8, String)>,
+        update_progress: Option<UpdateProgress>,
         driver_res: Option<Result<DriverInstallOutcome, String>>,
     }
 
@@ -603,10 +623,14 @@ mod imp {
         // Icons
         icon_big: Hicon,
         icon_small: Hicon,
-        // Tray
+        // Tray & async action flags
         tray_added: bool,
         tray_balloon_shown: bool,
         taskbar_created_msg: u32,
+        last_tray_tip: String,
+        driver_install_in_progress: bool,
+        action_in_progress: bool,
+        silent_upgraded: bool,
         // Diff caches to avoid 500ms SetWindowTextW flicker
         text_cache: HashMap<usize, String>,
         enable_cache: HashMap<usize, bool>,
@@ -776,7 +800,7 @@ mod imp {
                 IMAGE_ICON,
                 big_cx,
                 big_cy,
-                LR_DEFAULTCOLOR,
+                LR_DEFAULTCOLOR | LR_SHARED,
             );
             let icon_small = LoadImageW(
                 h_inst,
@@ -784,7 +808,7 @@ mod imp {
                 IMAGE_ICON,
                 sm_cx,
                 sm_cy,
-                LR_DEFAULTCOLOR,
+                LR_DEFAULTCOLOR | LR_SHARED,
             );
 
             Self {
@@ -812,6 +836,10 @@ mod imp {
                 tray_added: false,
                 tray_balloon_shown: false,
                 taskbar_created_msg: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                last_tray_tip: String::new(),
+                driver_install_in_progress: false,
+                action_in_progress: false,
+                silent_upgraded: false,
                 text_cache: HashMap::new(),
                 enable_cache: HashMap::new(),
                 section_labels: Vec::new(),
@@ -957,17 +985,12 @@ mod imp {
                 return;
             }
             self.dpi = new_dpi;
-            DeleteObject(self.font_title);
-            DeleteObject(self.font_section);
-            DeleteObject(self.font_ui);
-            DeleteObject(self.font_bold);
-            DeleteObject(self.font_small);
             let (ft, fs, fu, fb, fsm) = Self::create_fonts(new_dpi);
-            self.font_title = ft;
-            self.font_section = fs;
-            self.font_ui = fu;
-            self.font_bold = fb;
-            self.font_small = fsm;
+            let old_ft = std::mem::replace(&mut self.font_title, ft);
+            let old_fs = std::mem::replace(&mut self.font_section, fs);
+            let old_fu = std::mem::replace(&mut self.font_ui, fu);
+            let old_fb = std::mem::replace(&mut self.font_bold, fb);
+            let old_fsm = std::mem::replace(&mut self.font_small, fsm);
 
             for item in &self.layout_items {
                 if !item.hwnd.is_null() {
@@ -983,6 +1006,11 @@ mod imp {
                     SendMessageW(item.hwnd, WM_SETFONT, self.font_for(item.font) as usize, 1);
                 }
             }
+            DeleteObject(old_ft);
+            DeleteObject(old_fs);
+            DeleteObject(old_fu);
+            DeleteObject(old_fb);
+            DeleteObject(old_fsm);
             set_pad_canvas_dpi(self.pad_canvas, new_dpi);
         }
     }
@@ -999,12 +1027,6 @@ mod imp {
                 DeleteObject(self.br_bg);
                 DeleteObject(self.br_card);
                 DeleteObject(self.br_ctrl);
-                if !self.icon_big.is_null() {
-                    DestroyIcon(self.icon_big);
-                }
-                if !self.icon_small.is_null() {
-                    DestroyIcon(self.icon_small);
-                }
             }
         }
     }
@@ -1107,6 +1129,7 @@ mod imp {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver);
         }
         st.tray_added = ok;
+        st.last_tray_tip.clear();
         ok
     }
 
@@ -1122,10 +1145,11 @@ mod imp {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    unsafe fn update_tray_tooltip(hwnd: Hwnd, st: &UiState, text: &str) {
-        if !st.tray_added {
+    unsafe fn update_tray_tooltip(hwnd: Hwnd, st: &mut UiState, text: &str) {
+        if !st.tray_added || st.last_tray_tip == text {
             return;
         }
+        st.last_tray_tip = text.to_string();
         let mut nid = make_tray_data(hwnd, st);
         nid.u_flags = NIF_TIP | NIF_SHOWTIP;
         copy_wide_fixed(text, &mut nid.sz_tip);
@@ -1142,6 +1166,7 @@ mod imp {
         nid.u_id = 1;
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         st.tray_added = false;
+        st.last_tray_tip.clear();
     }
 
     unsafe fn show_main_window(hwnd: Hwnd, st: &mut UiState) {
@@ -1170,8 +1195,9 @@ mod imp {
         }
     }
 
-    unsafe fn show_tray_menu(hwnd: Hwnd, st: &mut UiState) {
-        let tr = strings(st.lang);
+    unsafe fn show_tray_menu(hwnd: Hwnd, ptr: *mut UiState) {
+        let lang = if ptr.is_null() { Lang::En } else { (*ptr).lang };
+        let tr = strings(lang);
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW as usize, wide(tr.tray_open).as_ptr());
         AppendMenuW(
@@ -1199,6 +1225,7 @@ mod imp {
         let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
+        // Never hold `&mut UiState` live across TrackPopupMenu modal message loop!
         let cmd = TrackPopupMenu(
             menu,
             TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -1211,20 +1238,27 @@ mod imp {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
 
+        if ptr.is_null() {
+            return;
+        }
         match cmd {
-            ID_TRAY_SHOW => show_main_window(hwnd, st),
+            ID_TRAY_SHOW => show_main_window(hwnd, &mut *ptr),
             ID_TRAY_UPDATE => {
+                let st = &mut *ptr;
                 show_main_window(hwnd, st);
                 spawn_update_check(hwnd, st, false);
             }
             ID_TRAY_REATTACH => {
-                let _ = st.mgr.reattach_usbip();
+                spawn_main_action(hwnd, &mut *ptr, MainAction::Reattach);
             }
             ID_TRAY_POWER_OFF => {
-                let _ = st.mgr.power_off_controller();
+                spawn_main_action(hwnd, &mut *ptr, MainAction::PowerOff);
             }
             ID_TRAY_QUIT => {
-                remove_tray_icon(hwnd, st);
+                {
+                    let st = &mut *ptr;
+                    remove_tray_icon(hwnd, st);
+                }
                 DestroyWindow(hwnd);
             }
             _ => {}
@@ -1460,7 +1494,7 @@ mod imp {
         st.btn_install_deps = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_install_drivers, BS_PUSHBUTTON | WS_TABSTOP, 208, 173, 106, 23, ID_BTN_INSTALL_DEPS, FontKind::Small);
         st.lbl_drivers_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 200, 286, 17, 0, FontKind::Small);
         st.lbl_opus_row = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 28, 219, 286, 17, 0, FontKind::Small);
-        st.lbl_steam_tip = create_ctrl(st, hwnd, h_inst, "STATIC", tr.tip_steam_input, SS_LEFT, 28, 238, 286, 16, 0, FontKind::Small);
+        st.lbl_steam_tip = create_ctrl(st, hwnd, h_inst, "STATIC", tr.tip_steam_input, SS_LEFT, 28, 236, 286, 26, 0, FontKind::Small);
 
         // Card Row 2 Right: Live Latency & Link (`x=336..644, y=168..258`)
         st.hdr_metrics = create_ctrl(st, hwnd, h_inst, "STATIC", tr.card_metrics, SS_LEFT, 348, 176, 284, 17, 0, FontKind::Section);
@@ -1732,6 +1766,10 @@ mod imp {
         st.lbl_footer_status = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 16, 535, 548, 18, 0, FontKind::Small);
         st.lbl_update_status = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 16, 535, 296, 18, 0, FontKind::Small);
         st.pb_update = create_ctrl(st, hwnd, h_inst, "msctls_progress32", "", PBS_SMOOTH, 320, 534, 242, 18, 0, FontKind::Small);
+        let empty_w = wide("");
+        let _ = SetWindowTheme(st.pb_update, empty_w.as_ptr(), empty_w.as_ptr());
+        SendMessageW(st.pb_update, PBM_SETBKCOLOR, 0, RGB_CTRL_BG as isize);
+        SendMessageW(st.pb_update, PBM_SETBARCOLOR, 0, RGB_ACCENT as isize);
         SendMessageW(st.pb_update, PBM_SETRANGE32, 0, 100);
         ShowWindow(st.lbl_update_status, SW_HIDE);
         ShowWindow(st.pb_update, SW_HIDE);
@@ -2043,11 +2081,12 @@ mod imp {
         }
         st.set_text(st.lbl_hidhide_state, &hh_txt);
         let can_cloak = snap.bt_connected && snap.deps.hidhide_cli.is_some();
-        st.set_enabled(st.btn_cloak, can_cloak && !snap.hidhide_cloaked);
-        st.set_enabled(st.btn_uncloak, can_cloak && snap.hidhide_cloaked);
+        let action_busy = st.action_in_progress;
+        st.set_enabled(st.btn_cloak, !action_busy && can_cloak && !snap.hidhide_cloaked);
+        st.set_enabled(st.btn_uncloak, !action_busy && can_cloak && snap.hidhide_cloaked);
 
         // Card 2 Left: Drivers & Runtime
-        let usbip_s = if snap.deps.usbip_exe.is_some() { "OK" } else { "MISSING" };
+        let usbip_s = if snap.deps.usbip_exe.is_some() { "OK" } else { tr.usbip_missing };
         let hh_s = if snap.deps.hidhide_cli.is_some() { "OK" } else { "—" };
         st.set_text(
             st.lbl_drivers_row,
@@ -2062,15 +2101,20 @@ mod imp {
             },
         );
         let needs_drivers = snap.deps.usbip_exe.is_none() || snap.deps.hidhide_cli.is_none();
-        st.set_enabled(st.btn_install_deps, needs_drivers);
-        st.set_text(
-            st.btn_install_deps,
-            if needs_drivers {
-                tr.btn_install_drivers
-            } else {
-                tr.btn_drivers_ok
-            },
-        );
+        if st.driver_install_in_progress {
+            st.set_enabled(st.btn_install_deps, false);
+            st.set_text(st.btn_install_deps, tr.btn_installing);
+        } else {
+            st.set_enabled(st.btn_install_deps, needs_drivers);
+            st.set_text(
+                st.btn_install_deps,
+                if needs_drivers {
+                    tr.btn_install_drivers
+                } else {
+                    tr.btn_drivers_ok
+                },
+            );
+        }
 
         // Card 2 Right: Live Latency & Link Metrics
         let poll_txt = if snap.bt_connected {
@@ -2182,7 +2226,9 @@ mod imp {
                 tr.btn_optimize_weak_bt
             },
         );
-        st.set_enabled(st.btn_power_off, snap.bt_connected);
+        st.set_enabled(st.btn_power_off, !st.action_in_progress && snap.bt_connected);
+        st.set_enabled(st.btn_recheck_bt, !st.action_in_progress);
+        st.set_enabled(st.btn_reattach, !st.action_in_progress);
 
         // Footer & Tray tooltip
         if !st.update_in_progress {
@@ -2201,8 +2247,58 @@ mod imp {
         update_tray_tooltip(hwnd, st, &tip);
     }
 
+    unsafe fn spawn_main_action(hwnd: Hwnd, st: &mut UiState, action: MainAction) {
+        if st.action_in_progress {
+            return;
+        }
+        st.action_in_progress = true;
+        for b in [
+            st.btn_cloak,
+            st.btn_uncloak,
+            st.btn_reattach,
+            st.btn_recheck_bt,
+            st.btn_power_off,
+        ] {
+            st.set_enabled(b, false);
+        }
+        let mgr = Arc::clone(&st.mgr);
+        let alive = Arc::clone(&st.alive);
+        let hwnd_raw = hwnd as usize;
+        std::thread::Builder::new()
+            .name("ds-win-action".into())
+            .spawn(move || {
+                match action {
+                    MainAction::Cloak => {
+                        if mgr.apply_hidhide_cloak().is_err() {
+                            let _ = mgr.cloak_bt_elevated();
+                        }
+                    }
+                    MainAction::Uncloak => {
+                        let _ = mgr.uncloak_hidhide();
+                    }
+                    MainAction::Reattach => {
+                        let _ = mgr.reattach_usbip();
+                    }
+                    MainAction::RecheckBt => {
+                        let _ = mgr.recheck_bluetooth_adapter();
+                    }
+                    MainAction::PowerOff => {
+                        let _ = mgr.power_off_controller();
+                    }
+                }
+                if alive.load(Ordering::Acquire) {
+                    PostMessageW(hwnd_raw as Hwnd, WM_APP_ACTION_DONE, 0, 0);
+                }
+            })
+            .ok();
+    }
+
     unsafe fn spawn_driver_install(hwnd: Hwnd, st: &mut UiState) {
+        if st.driver_install_in_progress {
+            return;
+        }
         let tr = strings(st.lang);
+        st.driver_install_in_progress = true;
         st.set_enabled(st.btn_install_deps, false);
         st.set_text(st.btn_install_deps, tr.btn_installing);
         let mgr = Arc::clone(&st.mgr);
@@ -2275,14 +2371,12 @@ mod imp {
         let inbox = Arc::clone(&st.inbox);
         let hwnd_raw = hwnd as usize;
         let tr = strings(st.lang);
-        let lbl_dl = tr.upd_downloading;
-        let lbl_inst = tr.upd_installing;
 
         st.update_in_progress = true;
         ShowWindow(st.lbl_footer_status, SW_HIDE);
         ShowWindow(st.lbl_update_status, SW_SHOWNORMAL);
         ShowWindow(st.pb_update, SW_SHOWNORMAL);
-        let init_txt = format!("{lbl_dl}{}... 0%", release.version);
+        let init_txt = format!("{}{}... 0%", tr.upd_downloading, release.version);
         st.set_text(st.lbl_update_status, &init_txt);
         SendMessageW(st.pb_update, PBM_SETPOS, 0, 0);
 
@@ -2294,35 +2388,37 @@ mod imp {
             .spawn(move || {
                 let alive_p = Arc::clone(&alive);
                 let inbox_p = Arc::clone(&inbox);
-                let res = download_and_launch_installer(&release, |dl, total| {
+                let ver = release.version.clone();
+                let res = download_and_launch_installer(&release, hwnd_raw, |dl, total, stage| {
                     if !alive_p.load(Ordering::Acquire) {
-                        return;
+                        return false;
                     }
-                    let (pct, txt) = if total > 0 && dl >= total {
-                        (95u8, lbl_inst.to_string())
-                    } else if total > 0 {
-                        let p = ((dl * 90) / total).min(90) as u8;
-                        (p, format!("{lbl_dl}{}... {}%", release.version, p))
-                    } else {
-                        let mb = dl as f64 / (1024.0 * 1024.0);
-                        let est = ((mb / 40.0) * 85.0).clamp(5.0, 88.0) as u8;
-                        (est, format!("{lbl_dl}{}... {:.1} MB", release.version, mb))
+                    let pct = match stage {
+                        DownloadStage::LaunchingInstaller => 100u8,
+                        DownloadStage::Downloading if total > 0 => ((dl * 95) / total).min(95) as u8,
+                        DownloadStage::Downloading => {
+                            let mb = dl as f64 / (1024.0 * 1024.0);
+                            ((mb / 40.0) * 90.0).clamp(5.0, 92.0) as u8
+                        }
                     };
                     if let Ok(mut b) = inbox_p.lock() {
-                        b.update_progress = Some((pct, txt));
+                        b.update_progress = Some(UpdateProgress {
+                            pct,
+                            stage,
+                            downloaded: dl,
+                            total,
+                            version: ver.clone(),
+                        });
                     }
                     PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
+                    true
                 });
-                UPDATE_BUSY.store(false, Ordering::SeqCst);
                 if !alive.load(Ordering::Acquire) {
+                    UPDATE_BUSY.store(false, Ordering::SeqCst);
                     return;
                 }
                 match res {
                     Ok(_) => {
-                        if let Ok(mut b) = inbox.lock() {
-                            b.update_progress = Some((100u8, lbl_inst.to_string()));
-                        }
-                        PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
                         mgr.push_log(format!(
                             "Launched silent updater for {} — restarting.",
                             release.tag_name
@@ -2340,26 +2436,31 @@ mod imp {
             .ok();
     }
 
-    unsafe fn handle_update_check_done(hwnd: Hwnd, st: &mut UiState) {
-        let item = st.inbox.lock().ok().and_then(|mut b| b.update_check.take());
+    unsafe fn handle_update_check_done(hwnd: Hwnd, ptr: *mut UiState) {
+        if ptr.is_null() {
+            UPDATE_BUSY.store(false, Ordering::SeqCst);
+            return;
+        }
+        let item = (*ptr)
+            .inbox
+            .lock()
+            .ok()
+            .and_then(|mut b| b.update_check.take());
         let Some((silent, res)) = item else {
             UPDATE_BUSY.store(false, Ordering::SeqCst);
             return;
         };
-        let tr = strings(st.lang);
+        let lang = (*ptr).lang;
+        let tr = strings(lang);
         let visible = IsWindowVisible(hwnd) != 0;
 
         match res {
             Ok(UpdateCheckOutcome::UpdateAvailable { current, release }) => {
                 if silent && !visible {
                     // Never pop a modal owned by an invisible window — notify cleanly via tray balloon!
-                    let title = format!("DualSense Bridge {} available", release.tag_name);
-                    let body = if st.lang == Lang::Ru {
-                        "Откройте приложение и нажмите «Проверить обнову»."
-                    } else {
-                        "Open DualSense Bridge and click Check Updates to install."
-                    };
-                    show_tray_balloon(hwnd, st, &title, body);
+                    let st = &mut *ptr;
+                    let title = format!("{} {}", tr.tray_update_avail_title, release.tag_name);
+                    show_tray_balloon(hwnd, st, &title, tr.tray_update_avail_body);
                     UPDATE_BUSY.store(false, Ordering::SeqCst);
                     st.set_enabled(st.btn_check_update, true);
                     st.set_text(st.btn_check_update, tr.btn_check_updates);
@@ -2374,6 +2475,7 @@ mod imp {
                     "v{current}  ->  {}{size_mb}\n\n{}",
                     release.tag_name, tr.dlg_update_avail_fmt
                 );
+                // No `&mut UiState` live during modal MessageBoxW!
                 let ans = MessageBoxW(
                     hwnd,
                     wide(&prompt).as_ptr(),
@@ -2382,7 +2484,7 @@ mod imp {
                 );
                 if ans == IDYES {
                     if release.installer_url.is_some() {
-                        start_update_download(hwnd, st, release);
+                        start_update_download(hwnd, &mut *ptr, release);
                         return;
                     } else {
                         open_url_in_browser(&release.html_url);
@@ -2424,8 +2526,9 @@ mod imp {
         }
 
         UPDATE_BUSY.store(false, Ordering::SeqCst);
+        let st = &mut *ptr;
         st.set_enabled(st.btn_check_update, true);
-        st.set_text(st.btn_check_update, tr.btn_check_updates);
+        st.set_text(st.btn_check_update, strings(st.lang).btn_check_updates);
     }
 
     unsafe fn paint_background(hwnd: Hwnd, hdc: Hdc, st: &UiState) {
@@ -2525,6 +2628,9 @@ mod imp {
                     let new_dpi = (wparam & 0xFFFF) as u32;
                     st.set_dpi(new_dpi);
                     let suggested = lparam as *const Rect;
+                    let style =
+                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+                    let (ow, oh) = calc_outer_window_size(style, new_dpi);
                     if !suggested.is_null() {
                         let r = *suggested;
                         SetWindowPos(
@@ -2532,8 +2638,8 @@ mod imp {
                             null_mut(),
                             r.left,
                             r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
+                            ow,
+                            oh,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
@@ -2630,16 +2736,12 @@ mod imp {
                         ID_TAB_SETTINGS if code == BN_CLICKED => set_active_tab(hwnd, st, 1),
                         ID_TAB_TEST if code == BN_CLICKED => set_active_tab(hwnd, st, 2),
 
-                        // Main tab actions
+                        // Main tab actions (offloaded so UAC / usbip / BT queries never freeze UI thread)
                         ID_BTN_CLOAK if code == BN_CLICKED => {
-                            if st.mgr.apply_hidhide_cloak().is_err() {
-                                let _ = st.mgr.cloak_bt_elevated();
-                            }
-                            refresh_live_status(hwnd, st);
+                            spawn_main_action(hwnd, st, MainAction::Cloak);
                         }
                         ID_BTN_UNCLOAK if code == BN_CLICKED => {
-                            let _ = st.mgr.uncloak_hidhide();
-                            refresh_live_status(hwnd, st);
+                            spawn_main_action(hwnd, st, MainAction::Uncloak);
                         }
                         ID_BTN_INSTALL_DEPS if code == BN_CLICKED => {
                             spawn_driver_install(hwnd, st);
@@ -2654,19 +2756,16 @@ mod imp {
                             refresh_live_status(hwnd, st);
                         }
                         ID_BTN_RECHECK_BT if code == BN_CLICKED => {
-                            let _ = st.mgr.recheck_bluetooth_adapter();
-                            refresh_live_status(hwnd, st);
+                            spawn_main_action(hwnd, st, MainAction::RecheckBt);
                         }
                         ID_BTN_POWER_OFF if code == BN_CLICKED => {
-                            let _ = st.mgr.power_off_controller();
-                            refresh_live_status(hwnd, st);
+                            spawn_main_action(hwnd, st, MainAction::PowerOff);
                         }
                         ID_BTN_CHECK_UPDATE if code == BN_CLICKED => {
                             spawn_update_check(hwnd, st, false);
                         }
                         ID_BTN_REATTACH if code == BN_CLICKED => {
-                            let _ = st.mgr.reattach_usbip();
-                            refresh_live_status(hwnd, st);
+                            spawn_main_action(hwnd, st, MainAction::Reattach);
                         }
                         ID_BTN_TRAY if code == BN_CLICKED => {
                             hide_to_tray(hwnd, st);
@@ -2709,6 +2808,7 @@ mod imp {
                         ID_BTN_RESET if code == BN_CLICKED => {
                             let mut def = BridgeSettings::default();
                             def.language = st.lang.code().to_string();
+                            let _ = set_start_with_windows(false);
                             st.mgr.update_settings(def);
                             load_settings_into_controls(st);
                             refresh_live_status(hwnd, st);
@@ -2753,46 +2853,69 @@ mod imp {
                 }
                 0
             }
-            WM_APP_DRIVER_DONE => {
+            WM_APP_ACTION_DONE => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
+                    st.action_in_progress = false;
+                    refresh_live_status(hwnd, st);
+                }
+                0
+            }
+            WM_APP_DRIVER_DONE => {
+                let mut modal: Option<(Result<DriverInstallOutcome, String>, &'static str)> = None;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.driver_install_in_progress = false;
                     let res = st.inbox.lock().ok().and_then(|mut b| b.driver_res.take());
                     refresh_live_status(hwnd, st);
                     if let Some(r) = res {
-                        match r {
-                            Ok(out) => {
-                                let title = wide("DualSense Bridge — Drivers");
-                                let body = wide(&out.message);
-                                MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
-                            }
-                            Err(e) => {
-                                let title = wide("DualSense Bridge — Drivers");
-                                let body = wide(&e);
-                                MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
-                            }
+                        modal = Some((r, strings(st.lang).dlg_drivers_title));
+                    }
+                }
+                if let Some((r, dlg_title)) = modal {
+                    let title = wide(dlg_title);
+                    match r {
+                        Ok(out) => {
+                            let body = wide(&out.message);
+                            MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                        }
+                        Err(e) => {
+                            let body = wide(&e);
+                            MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
                         }
                     }
                 }
                 0
             }
             WM_APP_UPDATE_CHECK_DONE => {
-                if !ptr.is_null() {
-                    handle_update_check_done(hwnd, &mut *ptr);
-                }
+                handle_update_check_done(hwnd, ptr);
                 0
             }
             WM_APP_UPDATE_PROGRESS => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    if let Some((pct, txt)) = st.inbox.lock().ok().and_then(|mut b| b.update_progress.take()) {
+                    if let Some(prog) = st.inbox.lock().ok().and_then(|mut b| b.update_progress.take()) {
+                        let tr = strings(st.lang);
+                        let txt = match prog.stage {
+                            DownloadStage::LaunchingInstaller => tr.upd_installing.to_string(),
+                            DownloadStage::Downloading if prog.total > 0 => {
+                                format!("{}{}... {}%", tr.upd_downloading, prog.version, prog.pct)
+                            }
+                            DownloadStage::Downloading => {
+                                let mb = prog.downloaded as f64 / (1024.0 * 1024.0);
+                                format!("{}{}... {:.1} MB", tr.upd_downloading, prog.version, mb)
+                            }
+                        };
                         st.set_text(st.lbl_update_status, &txt);
-                        SendMessageW(st.pb_update, PBM_SETPOS, pct as usize, 0);
-                        st.set_text(st.btn_check_update, &format!("{pct}%"));
+                        SendMessageW(st.pb_update, PBM_SETPOS, prog.pct as usize, 0);
+                        st.set_text(st.btn_check_update, &format!("{}%", prog.pct));
                     }
                 }
                 0
             }
             WM_APP_UPDATE_DL_DONE => {
+                UPDATE_BUSY.store(false, Ordering::SeqCst);
+                let mut err_modal: Option<(String, &'static str)> = None;
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     let tr = strings(st.lang);
@@ -2803,26 +2926,28 @@ mod imp {
                     st.set_enabled(st.btn_check_update, true);
                     st.set_text(st.btn_check_update, tr.btn_check_updates);
                     if let Some(Err(e)) = st.inbox.lock().ok().and_then(|mut b| b.update_dl.take()) {
-                        MessageBoxW(
-                            hwnd,
-                            wide(&e).as_ptr(),
-                            wide(tr.dlg_update_title).as_ptr(),
-                            MB_OK | MB_ICONWARNING,
-                        );
+                        err_modal = Some((e, tr.dlg_update_title));
                     }
+                }
+                if let Some((e, title)) = err_modal {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&e).as_ptr(),
+                        wide(title).as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
                 }
                 0
             }
             WM_TRAYICON => {
                 if !ptr.is_null() {
-                    let st = &mut *ptr;
                     let ev = (lparam as u32) & 0xFFFF;
                     match ev {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
-                            show_main_window(hwnd, st);
+                            show_main_window(hwnd, &mut *ptr);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
-                            show_tray_menu(hwnd, st);
+                            show_tray_menu(hwnd, ptr);
                         }
                         _ => {}
                     }
@@ -2837,7 +2962,9 @@ mod imp {
             }
             WM_QUIT_FOR_UPDATE => {
                 if !ptr.is_null() {
-                    remove_tray_icon(hwnd, &mut *ptr);
+                    let st = &mut *ptr;
+                    st.silent_upgraded = true;
+                    remove_tray_icon(hwnd, st);
                 }
                 DestroyWindow(hwnd);
                 0
@@ -2845,7 +2972,7 @@ mod imp {
             WM_CLOSE => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    if st.mgr.settings().minimize_to_tray {
+                    if !st.silent_upgraded && st.mgr.settings().minimize_to_tray {
                         hide_to_tray(hwnd, st);
                         return 0;
                     }
@@ -2909,7 +3036,7 @@ mod imp {
                     IMAGE_ICON,
                     big_cx,
                     big_cy,
-                    LR_DEFAULTCOLOR,
+                    LR_DEFAULTCOLOR | LR_SHARED,
                 ),
                 h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
                 hbr_background: null_mut(),
@@ -2921,7 +3048,7 @@ mod imp {
                     IMAGE_ICON,
                     sm_cx,
                     sm_cy,
-                    LR_DEFAULTCOLOR,
+                    LR_DEFAULTCOLOR | LR_SHARED,
                 ),
             };
             RegisterClassExW(&wc);

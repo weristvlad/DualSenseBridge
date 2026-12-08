@@ -18,7 +18,7 @@ mod win_setup {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
     const PAYLOAD_APP_EXE: &[u8] = include_bytes!("../../../dist/installer-stage/DualSenseBridge.exe");
@@ -287,6 +287,15 @@ mod win_setup {
         fn SetWindowTheme(hwnd: Hwnd, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> Hwnd;
+        fn WaitForSingleObject(hHandle: Hwnd, dwMilliseconds: u32) -> u32;
+        fn CloseHandle(hObject: Hwnd) -> i32;
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
     #[link(name = "advapi32")]
     extern "system" {
         fn RegCreateKeyExW(
@@ -324,7 +333,12 @@ mod win_setup {
         PathBuf::from(r"C:\Program Files")
     }
 
+    static INSTALL_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
     fn install_dir() -> PathBuf {
+        if let Some(p) = INSTALL_DIR_OVERRIDE.get() {
+            return p.clone();
+        }
         program_files_dir().join("DualSenseBridge")
     }
 
@@ -478,6 +492,7 @@ mod win_setup {
         install_hidhide: bool,
         create_shortcuts: bool,
         start_with_windows: bool,
+        wait_pid: Option<u32>,
     }
 
     struct InstallResult {
@@ -492,6 +507,17 @@ mod win_setup {
         let opus_dll = dir.join("opus.dll");
         let deps_ps1 = dir.join("setup-windows-deps.ps1");
         let uninstall_ps1 = dir.join("Uninstall.ps1");
+
+        if let Some(pid) = opts.wait_pid {
+            report(3, "Waiting for DualSenseBridge to close...");
+            unsafe {
+                let h = OpenProcess(SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    let _ = WaitForSingleObject(h, 5_000);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
 
         report(5, "Stopping any running DualSenseBridge instance...");
         let _ = Command::new("taskkill")
@@ -565,10 +591,10 @@ Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' 
 Remove-Item -Force "$env:PUBLIC\Desktop\DualSense Bridge.lnk" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\DualSense Bridge" -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DualSenseBridge' -ErrorAction SilentlyContinue
-Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul & rmdir /s /q "{dir}"' -WindowStyle Hidden
+Start-Process -FilePath 'cmd.exe' -ArgumentList '/c ping -n 3 127.0.0.1 >nul & rmdir /s /q "{dir_cmd}"' -WindowStyle Hidden
 "#,
             exe = exe_ps,
-            dir = dir.display()
+            dir_cmd = dir.display().to_string().replace('%', "%%")
         );
         let _ = fs::write(&uninstall_ps1, uninst_script);
 
@@ -645,24 +671,26 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
         let _ = fs::remove_dir_all(&tmp_dir);
 
         // Pre-configure HidHide while elevated (registers DualSenseBridge.exe + cloaks paired BT DualSense!)
-        if let Some(hidhide_cli) = find_hidhide_cli() {
-            report(86, "Configuring HidHide whitelist & BT DualSense cloaking...");
-            let ps_cloak = format!(
-                "$ErrorActionPreference='SilentlyContinue'; \
-                 $cli='{cli}'; $exe='{exe}'; \
-                 & $cli --app-reg $exe | Out-Null; \
-                 Get-PnpDevice -Class HIDClass | Where-Object {{ \
-                     $_.InstanceId -like 'HID\\{{00001124-*VID&0002054C_PID&0CE6*' -or \
-                     $_.InstanceId -like 'HID\\{{00001124-*VID&0002054C_PID&0DF2*' \
-                 }} | ForEach-Object {{ & $cli --dev-hide $_.InstanceId | Out-Null }}; \
-                 & $cli --cloak-on | Out-Null;",
-                cli = hidhide_cli.display().to_string().replace('\'', "''"),
-                exe = app_exe.display().to_string().replace('\'', "''"),
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cloak])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+        if opts.install_hidhide {
+            if let Some(hidhide_cli) = find_hidhide_cli() {
+                report(86, "Configuring HidHide whitelist & BT DualSense cloaking...");
+                let ps_cloak = format!(
+                    "$ErrorActionPreference='SilentlyContinue'; \
+                     $cli='{cli}'; $exe='{exe}'; \
+                     & $cli --app-reg $exe | Out-Null; \
+                     Get-PnpDevice -Class HIDClass | Where-Object {{ \
+                         $_.InstanceId -like 'HID\\{{00001124-*VID&0002054C_PID&0CE6*' -or \
+                         $_.InstanceId -like 'HID\\{{00001124-*VID&0002054C_PID&0DF2*' \
+                     }} | ForEach-Object {{ & $cli --dev-hide $_.InstanceId | Out-Null }}; \
+                     & $cli --cloak-on | Out-Null;",
+                    cli = hidhide_cli.display().to_string().replace('\'', "''"),
+                    exe = app_exe.display().to_string().replace('\'', "''"),
+                );
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cloak])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
         }
 
         // Register Windows Add/Remove Programs
@@ -1244,6 +1272,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                 0
             }
             WM_INSTALL_DONE => {
+                let mut err_msg: Option<String> = None;
                 if let Some(st) = ptr.as_mut() {
                     st.installing = false;
                     let res_opt = st.shared.lock().ok().and_then(|mut g| g.result.take());
@@ -1263,11 +1292,14 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                             for cid in [ID_CHK_USBIP, ID_CHK_HIDHIDE, ID_CHK_SHORTCUTS, ID_CHK_STARTUP] {
                                 EnableWindow(GetDlgItem(hwnd, cid as i32), 1);
                             }
-                            let cap = wide("DualSense Bridge Setup — Error");
-                            let body = wide(&res.summary);
-                            MessageBoxW(hwnd, body.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONWARNING);
+                            err_msg = Some(res.summary);
                         }
                     }
+                }
+                if let Some(msg) = err_msg {
+                    let cap = wide("DualSense Bridge Setup — Error");
+                    let body = wide(&msg);
+                    MessageBoxW(hwnd, body.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONWARNING);
                 }
                 0
             }
@@ -1275,6 +1307,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                 let id = (wparam & 0xFFFF) as u16;
                 let code = ((wparam >> 16) & 0xFFFF) as u16;
                 if code == BN_CLICKED {
+                    let mut action_reboot = false;
                     if let Some(st) = ptr.as_mut() {
                         match id {
                             ID_BTN_INSTALL if !st.installing => {
@@ -1289,6 +1322,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                                     install_hidhide: is_checked(hwnd, ID_CHK_HIDHIDE),
                                     create_shortcuts: is_checked(hwnd, ID_CHK_SHORTCUTS),
                                     start_with_windows: is_checked(hwnd, ID_CHK_STARTUP),
+                                    wait_pid: None,
                                 };
                                 let shared = Arc::clone(&st.shared);
                                 let hwnd_raw = hwnd as usize;
@@ -1316,17 +1350,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                                 DestroyWindow(hwnd);
                             }
                             ID_BTN_REBOOT => {
-                                let cap = wide("Reboot Windows Now?");
-                                let txt = wide(
-                                    "Save any open work before rebooting.\n\nReboot Windows now to activate usbip-win2 & HidHide?",
-                                );
-                                if MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
-                                    let _ = Command::new("shutdown")
-                                        .args(["/r", "/t", "0"])
-                                        .creation_flags(CREATE_NO_WINDOW)
-                                        .spawn();
-                                    DestroyWindow(hwnd);
-                                }
+                                action_reboot = true;
                             }
                             ID_BTN_CANCEL => {
                                 if !st.installing {
@@ -1334,6 +1358,19 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    if action_reboot {
+                        let cap = wide("Reboot Windows Now?");
+                        let txt = wide(
+                            "Save any open work before rebooting.\n\nReboot Windows now to activate usbip-win2 & HidHide?",
+                        );
+                        if MessageBoxW(hwnd, txt.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                            let _ = Command::new("shutdown")
+                                .args(["/r", "/t", "0"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            DestroyWindow(hwnd);
                         }
                     }
                 }
@@ -1358,25 +1395,70 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     }
 
     pub fn run() {
-        let is_update = std::env::args().any(|a| a == "--update");
-        let silent = is_update
-            || std::env::args().any(|a| a == "--silent" || a == "/S" || a == "/VERYSILENT");
-        let relaunch = is_update || std::env::args().any(|a| a == "--relaunch");
-        if silent {
-            if is_update {
-                // Allow the running client time to close cleanly before replacing files
-                thread::sleep(std::time::Duration::from_millis(400));
+        let mut is_update = false;
+        let mut silent = false;
+        let mut relaunch = false;
+        let mut wait_pid: Option<u32> = None;
+
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--update" => {
+                    is_update = true;
+                    silent = true;
+                    relaunch = true;
+                }
+                "--silent" | "/S" | "/VERYSILENT" => {
+                    silent = true;
+                }
+                "--relaunch" => {
+                    relaunch = true;
+                }
+                "--wait-pid" => {
+                    if let Some(v) = args.next() {
+                        wait_pid = v.parse::<u32>().ok();
+                    }
+                }
+                "--install-dir" => {
+                    if let Some(v) = args.next() {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            let _ = INSTALL_DIR_OVERRIDE.set(PathBuf::from(trimmed));
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+
+        if silent {
             let res = run_install(
                 InstallOptions {
                     install_usbip: !is_update,
                     install_hidhide: !is_update,
                     create_shortcuts: !is_update,
                     start_with_windows: false,
+                    wait_pid,
                 },
                 |_, _| {},
             );
             if !res.ok {
+                if is_update {
+                    unsafe {
+                        let cap = wide("DualSense Bridge Update Error");
+                        let body = wide(&format!(
+                            "Failed to install update:\n{}\n\nAttempting to reopen your existing version.",
+                            res.summary
+                        ));
+                        MessageBoxW(null_mut(), body.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONWARNING);
+                    }
+                    let app_exe = install_dir().join("DualSenseBridge.exe");
+                    if app_exe.is_file() {
+                        if Command::new("explorer.exe").arg(&app_exe).spawn().is_err() {
+                            let _ = Command::new(&app_exe).spawn();
+                        }
+                    }
+                }
                 std::process::exit(1);
             }
             if relaunch {
@@ -1389,11 +1471,16 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
                 if let Ok(self_exe) = std::env::current_exe() {
                     let tmp_root = std::env::temp_dir().to_string_lossy().to_ascii_lowercase();
                     let self_s = self_exe.to_string_lossy().to_ascii_lowercase();
-                    if self_s.starts_with(&tmp_root) {
+                    let fname = self_exe
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if self_s.starts_with(&tmp_root) && fname.starts_with("dualsensebridge-setup") {
+                        let escaped = self_exe.display().to_string().replace('%', "%%");
                         let _ = Command::new("cmd.exe")
                             .raw_arg(format!(
-                                "/c timeout /t 2 /nobreak >nul & del /f /q \"{}\"",
-                                self_exe.display()
+                                "/c ping -n 4 127.0.0.1 >nul & del /f /q \"{escaped}\""
                             ))
                             .creation_flags(CREATE_NO_WINDOW)
                             .spawn();

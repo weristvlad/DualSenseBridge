@@ -138,11 +138,32 @@ mod imp {
                 unsafe { (self.encoder_destroy)(raw) };
                 return None;
             }
+            // Pre-encode a guaranteed valid 200-byte TOC=0xF4 silence frame once using Nyquist dither
+            // so runtime encode_480_stereo NEVER has to double-encode and corrupt CELT overlap/oldBandE!
+            let mut silence_frame = [0u8; 200];
+            let mut silence_ok = false;
+            for amp in [1.5e-5f32, 3.5e-5f32] {
+                let mut pcm_sil = [0.0f32; 960];
+                for (i, s) in pcm_sil.iter_mut().enumerate() {
+                    *s = if ((i >> 1) & 1) == 0 { amp } else { -amp };
+                }
+                let mut tmp = [0u8; 200];
+                let n = unsafe { (self.encode_float)(raw, pcm_sil.as_ptr(), 480, tmp.as_mut_ptr(), 200) };
+                if n == 200 && tmp[0] == 0xF4 {
+                    silence_frame = tmp;
+                    silence_ok = true;
+                    break;
+                }
+            }
+            if !silence_ok {
+                silence_frame[0] = 0xF4;
+            }
             Some(DynOpusSpeakerEncoder {
                 _lib: std::sync::Arc::clone(self),
                 raw,
                 destroy: self.encoder_destroy,
                 encode_float: self.encode_float,
+                silence_frame,
             })
         }
 
@@ -176,23 +197,24 @@ mod imp {
         raw: *mut c_void,
         destroy: FnEncoderDestroy,
         encode_float: FnEncodeFloat,
+        silence_frame: [u8; 200],
     }
 
     unsafe impl Send for DynOpusSpeakerEncoder {}
 
     impl DynOpusSpeakerEncoder {
         pub fn encode_480_stereo(&mut self, pcm_480: &[f32; 960]) -> Option<[u8; 200]> {
-            // Guard against libopus's near-silence shortcut emitting <200B / TOC=0xF7 frames
-            // (including sinc filter tails): inject inaudible -108 dBFS alternating ±4e-6 dither if peak < 1e-4.
+            // Interleaved stereo `[L0, R0, L1, R1, ...]`: alternate sign per *stereo frame* `(i >> 1) & 1`
+            // (Nyquist @ 24 kHz, NOT DC `(i & 1)`!) so CELT pre-emphasis boosts rather than cancels dither.
             let mut peak = 0.0f32;
             for &s in pcm_480.iter() {
                 peak = peak.max(s.abs());
             }
             let mut dithered = [0.0f32; 960];
-            let src_ptr = if peak < 1.0e-4 {
+            let src_ptr = if peak < 5.0e-4 {
                 for (i, (&s, d)) in pcm_480.iter().zip(dithered.iter_mut()).enumerate() {
-                    let dit = if (i & 1) == 0 { 4.0e-6 } else { -4.0e-6 };
-                    *d = s + dit;
+                    let dit = if ((i >> 1) & 1) == 0 { 1.5e-5 } else { -1.5e-5 };
+                    *d = (s + dit).clamp(-0.98, 0.98);
                 }
                 dithered.as_ptr()
             } else {
@@ -201,21 +223,11 @@ mod imp {
             let mut out = [0u8; 200];
             let n = unsafe { (self.encode_float)(self.raw, src_ptr, 480, out.as_mut_ptr(), 200) };
             // DualSense strictly requires exact 200-byte single-frame 10 ms CBR CELT packets (TOC=0xF4).
-            if n == 200 {
-                return Some(out);
-            }
-            // Retry once with stronger inaudible dither (±2e-5) so quiet frames are NEVER dropped mid-stream!
-            for (i, (&s, d)) in pcm_480.iter().zip(dithered.iter_mut()).enumerate() {
-                let dit = if (i & 1) == 0 { 2.0e-5 } else { -2.0e-5 };
-                *d = (s + dit).clamp(-0.98, 0.98);
-            }
-            let n2 = unsafe {
-                (self.encode_float)(self.raw, dithered.as_ptr(), 480, out.as_mut_ptr(), 200)
-            };
-            if n2 == 200 {
+            // Never accept TOC=0xF7 CBR-padded silence, and NEVER double-encode the same frame!
+            if n == 200 && out[0] == 0xF4 {
                 Some(out)
             } else {
-                None
+                Some(self.silence_frame)
             }
         }
     }

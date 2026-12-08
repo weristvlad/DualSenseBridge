@@ -194,9 +194,10 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
         while let Some((dl_url, next_pos)) =
             extract_json_string(json, "browser_download_url", cursor)
         {
-            // Look back within a safe UTF-8 char-boundary window (~2500 bytes) for the matching asset `"name"` & `"size"`
-            let mut win_start = next_pos.saturating_sub(2500).max(assets_pos);
-            while win_start > assets_pos && !json.is_char_boundary(win_start) {
+            // Look back within this asset's slice (`cursor..next_pos`) capped to ~4 KB so `"name"`
+            // never bleeds from a preceding asset object
+            let mut win_start = next_pos.saturating_sub(4096).max(cursor);
+            while win_start > cursor && !json.is_char_boundary(win_start) {
                 win_start -= 1;
             }
             let window = &json[win_start..next_pos];
@@ -242,16 +243,27 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStage {
+    Downloading,
+    LaunchingInstaller,
+}
+
+#[allow(dead_code)]
 pub fn check_for_updates() -> Result<UpdateCheckOutcome, String> {
     imp::check_for_updates()
 }
 
 #[allow(dead_code)]
-pub fn download_and_launch_installer<F>(release: &ReleaseInfo, on_progress: F) -> Result<PathBuf, String>
+pub fn download_and_launch_installer<F>(
+    release: &ReleaseInfo,
+    hwnd_raw: usize,
+    on_progress: F,
+) -> Result<PathBuf, String>
 where
-    F: Fn(u64, u64),
+    F: Fn(u64, u64, DownloadStage) -> bool,
 {
-    imp::download_and_launch_installer(release, on_progress)
+    imp::download_and_launch_installer(release, hwnd_raw, on_progress)
 }
 
 #[allow(dead_code)]
@@ -359,6 +371,25 @@ mod imp {
         fn GetLastError() -> u32;
     }
 
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: Hwnd,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
@@ -369,6 +400,7 @@ mod imp {
             lpDirectory: *const u16,
             nShowCmd: i32,
         ) -> isize;
+        fn ShellExecuteExW(pExecInfo: *mut ShellExecuteInfoW) -> i32;
     }
 
     struct WinHttpHandle(Hinternet);
@@ -491,10 +523,11 @@ mod imp {
             }
         }
 
-        // Verify final URL after any HTTPS redirects still belongs strictly to GitHub
-        let mut final_url_buf = [0u16; 1024];
-        let mut final_url_bytes = (final_url_buf.len() * 2) as u32;
-        let got_final = unsafe {
+        // Verify final URL after any HTTPS redirects still belongs strictly to GitHub (fail-closed!)
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        let mut final_url_bytes: u32 = 2048;
+        let mut final_url_buf = vec![0u16; (final_url_bytes as usize) / 2];
+        let mut got_final = unsafe {
             WinHttpQueryOption(
                 req.0,
                 WINHTTP_OPTION_URL,
@@ -502,16 +535,31 @@ mod imp {
                 &mut final_url_bytes,
             ) != 0
         };
-        if got_final {
-            let units = ((final_url_bytes as usize) / 2).min(final_url_buf.len());
-            let end = final_url_buf[..units]
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(units);
-            let final_url = String::from_utf16_lossy(&final_url_buf[..end]);
-            if !is_trusted_github_url(&final_url) {
-                return Err("Untrusted HTTPS redirect target rejected.".into());
-            }
+        if !got_final && unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER && final_url_bytes > 0 {
+            final_url_buf.resize(((final_url_bytes as usize) + 1) / 2, 0);
+            got_final = unsafe {
+                WinHttpQueryOption(
+                    req.0,
+                    WINHTTP_OPTION_URL,
+                    final_url_buf.as_mut_ptr() as *mut c_void,
+                    &mut final_url_bytes,
+                ) != 0
+            };
+        }
+        if !got_final {
+            return Err(format!(
+                "Failed verifying HTTPS redirect URL (WinHTTP error {}).",
+                unsafe { GetLastError() }
+            ));
+        }
+        let units = ((final_url_bytes as usize) / 2).min(final_url_buf.len());
+        let end = final_url_buf[..units]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(units);
+        let final_url = String::from_utf16_lossy(&final_url_buf[..end]);
+        if !is_trusted_github_url(&final_url) {
+            return Err("Untrusted HTTPS redirect target rejected.".into());
         }
 
         let mut status: u32 = 0;
@@ -625,10 +673,11 @@ mod imp {
 
     pub fn download_and_launch_installer<F>(
         release: &ReleaseInfo,
+        hwnd_raw: usize,
         on_progress: F,
     ) -> Result<PathBuf, String>
     where
-        F: Fn(u64, u64),
+        F: Fn(u64, u64, DownloadStage) -> bool,
     {
         let Some(ref url) = release.installer_url else {
             open_url_in_browser(&release.html_url);
@@ -657,7 +706,10 @@ mod imp {
             }
             file.write_all(chunk)
                 .map_err(|e| format!("Failed writing updater file: {e}"))?;
-            on_progress(dl, if total > 0 { total } else { expected_total });
+            let eff_total = if total > 0 { total } else { expected_total };
+            if !on_progress(dl, eff_total, DownloadStage::Downloading) {
+                return Err("Update download cancelled.".into());
+            }
             Ok(())
         });
 
@@ -678,25 +730,53 @@ mod imp {
             ));
         }
 
+        if !on_progress(bytes_written, bytes_written, DownloadStage::LaunchingInstaller) {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Update cancelled before launch.".into());
+        }
+
+        let install_dir_str = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.display().to_string()))
+            .filter(|s| !s.is_empty());
+        let params_str = if let Some(ref idir) = install_dir_str {
+            format!("--update --wait-pid {pid} --install-dir \"{idir}\"")
+        } else {
+            format!("--update --wait-pid {pid}")
+        };
+
+        const ERROR_CANCELLED: u32 = 1223;
+        const ERROR_ACCESS_DENIED: u32 = 5;
         let verb = wide("open");
         let path_w = wide_os(dest.as_os_str());
-        let params_w = wide("--update");
-        let rc = unsafe {
-            ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                path_w.as_ptr(),
-                params_w.as_ptr(),
-                null(),
-                SW_HIDE,
-            )
+        let params_w = wide(&params_str);
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0,
+            hwnd: hwnd_raw as Hwnd,
+            lp_verb: verb.as_ptr(),
+            lp_file: path_w.as_ptr(),
+            lp_parameters: params_w.as_ptr(),
+            lp_directory: null(),
+            n_show: SW_HIDE,
+            h_inst_app: null_mut(),
+            lp_id_list: null_mut(),
+            lp_class: null(),
+            hkey_class: null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: null_mut(),
+            h_process: null_mut(),
         };
-        if rc <= 32 {
+        let launched = unsafe { ShellExecuteExW(&mut sei) != 0 };
+        if !launched {
+            let err = unsafe { GetLastError() };
             let _ = std::fs::remove_file(&dest);
-            if rc == 5 {
+            if err == ERROR_CANCELLED || err == ERROR_ACCESS_DENIED {
                 return Err("Update elevation (UAC) was cancelled or denied.".into());
             }
-            return Err(format!("Failed launching silent updater (ShellExecuteW code {rc})."));
+            return Err(format!(
+                "Failed launching silent updater (Win32 error {err})."
+            ));
         }
         Ok(dest)
     }
@@ -730,10 +810,11 @@ mod imp {
 
     pub fn download_and_launch_installer<F>(
         _release: &ReleaseInfo,
+        _hwnd_raw: usize,
         _on_progress: F,
     ) -> Result<PathBuf, String>
     where
-        F: Fn(u64, u64),
+        F: Fn(u64, u64, DownloadStage) -> bool,
     {
         Err("GitHub auto-updater is Windows-only.".into())
     }

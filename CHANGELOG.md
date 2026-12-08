@@ -2,6 +2,24 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.2] - 2026-12-08
+
+### Fixed & Optimized
+- **Audio, HD Haptics & Low-Latency Pipeline**:
+  - Replaced `HANN16` decimation with a shift-invariant **4th-order Butterworth IIR LPF (`fc = 850 Hz` @ 48 kHz, -42.4 dB @ 2.85 kHz)** in `audio_pipe.rs`, eliminating decimation phase blind spots and aliasing crackle during continuous driving/surface vibration.
+  - Fixed `opus_dyn.rs` interleaved-stereo Nyquist dither (`((i >> 1) & 1) == 0` at `±1.5e-5`), pre-encoded a valid `TOC = 0xF4` 200-byte silence frame, and removed double `encode_float` retries that corrupted CELT MDCT state.
+  - Split `speaker_in` (`speaker_enc` + `speaker_out`) so audio encoding never holds the consumer lock, fixed `take_opus_frames(2)` partial-queue drops, bounded the USB-vs-BT clock PLL (`±600 µs`), prevented `0x36`+`0x32` splits, enabled opportunistic `0x36` embedded `0x02` state piggybacking, and eliminated heap allocations on the 94 Hz BT TX path via `[u8; 547]` stack buffers.
+  - Preserved hardware `MicMute` (`0x10`), `HeadphoneMute` (`0x40`), and DualSense Edge byte 63 across BT output packets; fixed `PendingStateTx::push_usb_0x02` flag gating, Rumble v1/v2 reconciliation, Lightbar `0x08` clearing, and LPF byte `40` propagation.
+  - Fixed `IsoScheduler` bounded wakeup & 5 ms catch-up window, coalesced ISO OUT packets, purged stale URBs on `OP_REQ_IMPORT` re-attach, and joined USB/IP client sockets cleanly on shutdown.
+- **Windows HID, Bluetooth Checker & System Integration**:
+  - Minimized HID handle access (`0` for feature control, overlapped read/write handles), split `ctrl_lock` from `write_lock`, and fixed `probe_bluetooth_radio` `DEVPROP_TYPE_STRING_LIST` parsing + `BluetoothFindFirstRadio` handle cleanup.
+  - Offloaded `urb_loop` `SET_FEATURE` (`0x60..=0x7B`, `0x80`, `0x81`) and `Weak BT` non-trigger throttling onto `bt_output_tx_loop` so final rumble-OFF and LED packets are never dropped.
+  - Hardened `is_bt_cloaked_in_hidhide` (full drive-less NT path check + fail-closed `--app-list`), verified exe path in `is_start_with_windows_enabled`, and added PID-suffixed driver scripts + single-line/BOM JSON parsing in `config.rs`.
+- **Silent Updater, Installer & Win32 UI**:
+  - Updated `updater.rs` to fail-closed `WINHTTP_OPTION_URL` redirect validation with `ERROR_INSUFFICIENT_BUFFER` retry, isolated asset JSON window scans, download cancellation support, and parented `ShellExecuteExW` (`--update --wait-pid <pid> --install-dir "<dir>"`) with clean `ERROR_CANCELLED` detection.
+  - Updated `dualsense-installer` with `--wait-pid` (`OpenProcess` + `WaitForSingleObject`), `--install-dir`, skipping HidHide PS1 re-cloaking on updates, error fallback + relaunch on failed updates, `ping -n` self-delete / uninstall scripts, and System DPI awareness.
+  - Fixed `&mut UiState` aliasing across `MessageBoxW`/`TrackPopupMenu`, `WM_DPICHANGED` GDI font use-after-free + outer window sizing, dark-styled `pb_update`, `driver_install_in_progress`/`action_in_progress`/`silent_upgraded` guards, async Main-tab buttons, idle 2D canvas repaint suppression, and remaining Russian UI localizations.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed

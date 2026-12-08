@@ -140,6 +140,7 @@ mod imp {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     type Handle = *mut c_void;
@@ -559,7 +560,20 @@ mod imp {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        Some(utf16_z_to_string(&u16s))
+        if prop_type == DEVPROP_TYPE_STRING_LIST {
+            let joined: Vec<String> = u16s
+                .split(|&c| c == 0)
+                .filter(|seg| !seg.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined.join(";"))
+            }
+        } else {
+            Some(utf16_z_to_string(&u16s))
+        }
     }
 
     fn cm_get_devnode_string(devnode: u32, key: &DevPropKey) -> Option<String> {
@@ -584,7 +598,20 @@ mod imp {
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        Some(utf16_z_to_string(&u16s))
+        if prop_type == DEVPROP_TYPE_STRING_LIST {
+            let joined: Vec<String> = u16s
+                .split(|&c| c == 0)
+                .filter(|seg| !seg.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined.join(";"))
+            }
+        } else {
+            Some(utf16_z_to_string(&u16s))
+        }
     }
 
     fn cm_get_devnode_u8(devnode: u32, key: &DevPropKey) -> Option<u8> {
@@ -718,7 +745,7 @@ mod imp {
 
             // Open the exact radio handle for BluetoothGetRadioInfo + IOCTL + connected devices
             let w_iface = wide_nul(iface_path);
-            let h_radio = unsafe {
+            let mut h_radio = unsafe {
                 CreateFileW(
                     w_iface.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
@@ -729,6 +756,32 @@ mod imp {
                     null_mut(),
                 )
             };
+            if h_radio == INVALID_HANDLE_VALUE || h_radio.is_null() {
+                h_radio = unsafe {
+                    CreateFileW(
+                        w_iface.as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        null(),
+                        OPEN_EXISTING,
+                        0,
+                        null_mut(),
+                    )
+                };
+            }
+            if h_radio == INVALID_HANDLE_VALUE || h_radio.is_null() {
+                h_radio = unsafe {
+                    CreateFileW(
+                        w_iface.as_ptr(),
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        null(),
+                        OPEN_EXISTING,
+                        0,
+                        null_mut(),
+                    )
+                };
+            }
             if h_radio != INVALID_HANDLE_VALUE && !h_radio.is_null() {
                 enrich_profile_from_radio_handle(h_radio, controller_bt_mac, &mut prof);
                 unsafe { CloseHandle(h_radio) };
@@ -749,24 +802,24 @@ mod imp {
         }
 
         // Fallback via BluetoothFindFirstRadio if cfgmgr32 interface enumeration returned nothing
-        if best.is_none() {
+        // OR if CreateFileW failed to enrich manufacturer_id on the discovered interface
+        if best.as_ref().map(|(_, p)| p.manufacturer_id == 0).unwrap_or(true) {
             let params = BluetoothFindRadioParams {
                 dw_size: std::mem::size_of::<BluetoothFindRadioParams>() as u32,
             };
             let mut h_radio: Handle = null_mut();
             let find = unsafe { BluetoothFindFirstRadio(&params, &mut h_radio) };
-            if !find.is_null() && !h_radio.is_null() {
-                let mut prof = BluetoothRadioProfile {
-                    found: true,
-                    ..Default::default()
-                };
-                enrich_profile_from_radio_handle(h_radio, controller_bt_mac, &mut prof);
-                classify_adapter_fingerprints(&mut prof);
-                unsafe {
-                    CloseHandle(h_radio);
-                    BluetoothFindRadioClose(find);
+            if !find.is_null() {
+                if !h_radio.is_null() {
+                    let mut prof = best.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+                    prof.found = true;
+                    enrich_profile_from_radio_handle(h_radio, controller_bt_mac, &mut prof);
+                    classify_adapter_fingerprints(&mut prof);
+                    unsafe { CloseHandle(h_radio) };
+                    let prev_matched = best.as_ref().map(|(m, _)| *m).unwrap_or(false);
+                    best = Some((prev_matched, prof));
                 }
-                best = Some((false, prof));
+                unsafe { BluetoothFindRadioClose(find) };
             }
         }
 
@@ -906,7 +959,10 @@ mod imp {
         write_event: Handle,
         ctrl_handle: Handle,
         read_handle: Handle,
+        read_event: Handle,
+        cancelled: AtomicBool,
         write_lock: Mutex<()>,
+        ctrl_lock: Mutex<()>,
     }
 
     unsafe impl Send for WinHidDevice {}
@@ -919,10 +975,11 @@ mod imp {
             let mut out = Vec::new();
             for path in enumerate_interface_paths(&hid_guid) {
                 let w = wide_nul(&path);
+                // Access = 0 avoids allocating unused kernel HID input rings or hitting exclusive-open locks!
                 let h = unsafe {
                     CreateFileW(
                         w.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
+                        0,
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                         null(),
                         OPEN_EXISTING,
@@ -1012,7 +1069,7 @@ mod imp {
             let write_handle = unsafe {
                 CreateFileW(
                     w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     null(),
                     OPEN_EXISTING,
@@ -1032,7 +1089,7 @@ mod imp {
             let ctrl_handle = unsafe {
                 CreateFileW(
                     w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     null(),
                     OPEN_EXISTING,
@@ -1048,20 +1105,31 @@ mod imp {
                 }
                 return Err(io::Error::from_raw_os_error(err));
             }
+            let read_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if read_event.is_null() {
+                let err = unsafe { GetLastError() as i32 };
+                unsafe {
+                    CloseHandle(ctrl_handle);
+                    CloseHandle(write_event);
+                    CloseHandle(write_handle);
+                }
+                return Err(io::Error::from_raw_os_error(err));
+            }
             let read_handle = unsafe {
                 CreateFileW(
                     w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     null(),
                     OPEN_EXISTING,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     null_mut(),
                 )
             };
             if read_handle == INVALID_HANDLE_VALUE || read_handle.is_null() {
                 let err = unsafe { GetLastError() as i32 };
                 unsafe {
+                    CloseHandle(read_event);
                     CloseHandle(ctrl_handle);
                     CloseHandle(write_event);
                     CloseHandle(write_handle);
@@ -1079,7 +1147,10 @@ mod imp {
                 write_event,
                 ctrl_handle,
                 read_handle,
+                read_event,
+                cancelled: AtomicBool::new(false),
                 write_lock: Mutex::new(()),
+                ctrl_lock: Mutex::new(()),
             })
         }
 
@@ -1090,6 +1161,7 @@ mod imp {
         }
 
         pub fn cancel_pending_reads(&self) {
+            self.cancelled.store(true, Ordering::Release);
             unsafe {
                 CancelIoEx(self.read_handle, null_mut());
                 CancelIoEx(self.write_handle, null_mut());
@@ -1124,7 +1196,7 @@ mod imp {
             let len = self.info.feature_len.max(64);
             let mut buf = vec![0u8; len];
             buf[0] = report_id;
-            let _g = self.write_lock.lock().ok()?;
+            let _g = self.ctrl_lock.lock().ok()?;
             let ok = unsafe { HidD_GetFeature(self.ctrl_handle, buf.as_mut_ptr(), len as u32) != 0 };
             if ok { Some(buf) } else { None }
         }
@@ -1133,7 +1205,7 @@ mod imp {
             let len = self.info.feature_len.max(report.len());
             let mut buf = vec![0u8; len];
             buf[..report.len()].copy_from_slice(report);
-            let _g = self.write_lock.lock().map_err(|_| io::Error::other("lock"))?;
+            let _g = self.ctrl_lock.lock().map_err(|_| io::Error::other("lock"))?;
             let ok = unsafe { HidD_SetFeature(self.ctrl_handle, buf.as_ptr(), len as u32) != 0 };
             if ok {
                 Ok(())
@@ -1151,21 +1223,64 @@ mod imp {
         }
 
         fn read_input_into(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "HID read cancelled"));
+            }
             let req_len = self.info.input_len.max(78).min(buf.len());
-            let mut got = 0u32;
-            let ok = unsafe {
-                ReadFile(
+            unsafe {
+                let _ = ResetEvent(self.read_event);
+                let mut ovl = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: self.read_event,
+                };
+                let mut got = 0u32;
+                let ok = ReadFile(
                     self.read_handle,
                     buf.as_mut_ptr(),
                     req_len as u32,
                     &mut got,
-                    null_mut(),
-                ) != 0
-            };
-            if ok {
-                Ok(got as usize)
-            } else {
-                Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }))
+                    &mut ovl as *mut Overlapped as *mut c_void,
+                ) != 0;
+                if ok {
+                    return Ok(got as usize);
+                }
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                loop {
+                    let wait = WaitForSingleObject(self.read_event, 200);
+                    if wait == WAIT_OBJECT_0 {
+                        if GetOverlappedResult(self.read_handle, &mut ovl, &mut got, 0) != 0 {
+                            return Ok(got as usize);
+                        }
+                        return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+                    }
+                    if wait == WAIT_TIMEOUT {
+                        if self.cancelled.load(Ordering::Acquire) {
+                            let _ = CancelIoEx(
+                                self.read_handle,
+                                &mut ovl as *mut Overlapped as *mut c_void,
+                            );
+                            let _ = GetOverlappedResult(self.read_handle, &mut ovl, &mut got, 1);
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "HID read cancelled",
+                            ));
+                        }
+                        continue;
+                    }
+                    let wait_err = GetLastError();
+                    let _ = CancelIoEx(
+                        self.read_handle,
+                        &mut ovl as *mut Overlapped as *mut c_void,
+                    );
+                    let _ = GetOverlappedResult(self.read_handle, &mut ovl, &mut got, 1);
+                    return Err(io::Error::from_raw_os_error(wait_err as i32));
+                }
             }
         }
 
@@ -1215,16 +1330,19 @@ mod imp {
                         Err(io::Error::from_raw_os_error(GetLastError() as i32))
                     }
                 } else {
+                    let wait_err = GetLastError();
                     // Cancel stalled overlapped write and wait for kernel completion before stack buffer drops!
                     let _ = CancelIoEx(self.write_handle, &mut ovl as *mut Overlapped as *mut c_void);
-                    let _ = GetOverlappedResult(self.write_handle, &mut ovl, &mut written, 1);
+                    if GetOverlappedResult(self.write_handle, &mut ovl, &mut written, 1) != 0 {
+                        return Ok(());
+                    }
                     if wait == WAIT_TIMEOUT {
                         Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "Bluetooth HID write timed out",
                         ))
                     } else {
-                        Err(io::Error::from_raw_os_error(GetLastError() as i32))
+                        Err(io::Error::from_raw_os_error(wait_err as i32))
                     }
                 }
             }
@@ -1277,10 +1395,12 @@ mod imp {
 
     impl Drop for WinHidDevice {
         fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
             unsafe {
                 CancelIoEx(self.read_handle, null_mut());
                 CancelIoEx(self.write_handle, null_mut());
                 CloseHandle(self.read_handle);
+                CloseHandle(self.read_event);
                 CloseHandle(self.ctrl_handle);
                 CloseHandle(self.write_handle);
                 CloseHandle(self.write_event);

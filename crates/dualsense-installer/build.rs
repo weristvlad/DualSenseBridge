@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../dualsense-win/assets/app.ico");
     println!("cargo:rerun-if-changed=../../dist/installer-stage/DualSenseBridge.exe");
     println!("cargo:rerun-if-changed=../../dist/installer-stage/opus.dll");
+    println!("cargo:rerun-if-changed=../../dist/installer-stage/setup-windows-deps.ps1");
     println!("cargo:rerun-if-changed=../../dist/installer-stage/USBip-x64.exe");
     println!("cargo:rerun-if-changed=../../dist/installer-stage/HidHide-x64.exe");
 

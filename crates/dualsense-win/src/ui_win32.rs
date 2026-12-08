@@ -89,6 +89,7 @@ mod imp {
     const SS_RIGHT: u32 = 0x0000_0002;
     const TBS_HORZ: u32 = 0x0000;
     const TBS_AUTOTICKS: u32 = 0x0001;
+    const PBS_SMOOTH: u32 = 0x01;
 
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
@@ -134,6 +135,8 @@ mod imp {
     const TBM_SETTICFREQ: u32 = 0x0414;
     const TB_THUMBPOSITION: u16 = 4;
     const TB_ENDTRACK: u16 = 8;
+    const PBM_SETRANGE32: u32 = 0x0406;
+    const PBM_SETPOS: u32 = 0x0402;
 
     const SW_HIDE: i32 = 0;
     const SW_SHOWNORMAL: i32 = 1;
@@ -152,6 +155,7 @@ mod imp {
     const SM_CYICON: i32 = 12;
     const IDI_APP_ICON: usize = 1;
     const ICC_BAR_CLASSES: u32 = 0x0000_0004;
+    const ICC_PROGRESS_CLASS: u32 = 0x0000_0020;
     const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
 
     const NIM_ADD: u32 = 0;
@@ -575,7 +579,7 @@ mod imp {
     struct AsyncInbox {
         update_check: Option<(bool, Result<UpdateCheckOutcome, String>)>,
         update_dl: Option<Result<String, String>>,
-        update_progress: Option<String>,
+        update_progress: Option<(u8, String)>,
         driver_res: Option<Result<DriverInstallOutcome, String>>,
     }
 
@@ -619,6 +623,9 @@ mod imp {
         btn_tab_settings: Hwnd,
         btn_tab_test: Hwnd,
         lbl_footer_status: Hwnd,
+        lbl_update_status: Hwnd,
+        pb_update: Hwnd,
+        update_in_progress: bool,
         btn_quit: Hwnd,
 
         // Tab containers
@@ -817,6 +824,9 @@ mod imp {
                 btn_tab_settings: null_mut(),
                 btn_tab_test: null_mut(),
                 lbl_footer_status: null_mut(),
+                lbl_update_status: null_mut(),
+                pb_update: null_mut(),
+                update_in_progress: false,
                 btn_quit: null_mut(),
                 main_ctrls: Vec::new(),
                 settings_ctrls: Vec::new(),
@@ -1720,6 +1730,11 @@ mod imp {
 
         // --- Shared Footer Strip (`y = 524..568`) ---
         st.lbl_footer_status = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 16, 535, 548, 18, 0, FontKind::Small);
+        st.lbl_update_status = create_ctrl(st, hwnd, h_inst, "STATIC", "", SS_LEFT, 16, 535, 296, 18, 0, FontKind::Small);
+        st.pb_update = create_ctrl(st, hwnd, h_inst, "msctls_progress32", "", PBS_SMOOTH, 320, 534, 242, 18, 0, FontKind::Small);
+        SendMessageW(st.pb_update, PBM_SETRANGE32, 0, 100);
+        ShowWindow(st.lbl_update_status, SW_HIDE);
+        ShowWindow(st.pb_update, SW_HIDE);
         st.btn_quit = create_ctrl(st, hwnd, h_inst, "BUTTON", tr.btn_quit, BS_PUSHBUTTON | WS_TABSTOP, 572, 530, 72, 26, ID_BTN_QUIT, FontKind::Small);
         apply_dark_theme(st.btn_quit, "DarkMode_Explorer");
 
@@ -2170,7 +2185,9 @@ mod imp {
         st.set_enabled(st.btn_power_off, snap.bt_connected);
 
         // Footer & Tray tooltip
-        st.set_text(st.lbl_footer_status, &snap.last_status_message);
+        if !st.update_in_progress {
+            st.set_text(st.lbl_footer_status, &snap.last_status_message);
+        }
 
         let tip = if snap.bt_connected {
             format!(
@@ -2257,6 +2274,18 @@ mod imp {
         let alive = Arc::clone(&st.alive);
         let inbox = Arc::clone(&st.inbox);
         let hwnd_raw = hwnd as usize;
+        let tr = strings(st.lang);
+        let lbl_dl = tr.upd_downloading;
+        let lbl_inst = tr.upd_installing;
+
+        st.update_in_progress = true;
+        ShowWindow(st.lbl_footer_status, SW_HIDE);
+        ShowWindow(st.lbl_update_status, SW_SHOWNORMAL);
+        ShowWindow(st.pb_update, SW_SHOWNORMAL);
+        let init_txt = format!("{lbl_dl}{}... 0%", release.version);
+        st.set_text(st.lbl_update_status, &init_txt);
+        SendMessageW(st.pb_update, PBM_SETPOS, 0, 0);
+
         st.set_enabled(st.btn_check_update, false);
         st.set_text(st.btn_check_update, "0%");
 
@@ -2269,14 +2298,18 @@ mod imp {
                     if !alive_p.load(Ordering::Acquire) {
                         return;
                     }
-                    let txt = if total > 0 {
-                        let pct = ((dl * 100) / total).min(100);
-                        format!("Downloading v{}... {}%", release.version, pct)
+                    let (pct, txt) = if total > 0 && dl >= total {
+                        (95u8, lbl_inst.to_string())
+                    } else if total > 0 {
+                        let p = ((dl * 90) / total).min(90) as u8;
+                        (p, format!("{lbl_dl}{}... {}%", release.version, p))
                     } else {
-                        format!("Downloading v{}... {:.1} MB", release.version, dl as f64 / (1024.0 * 1024.0))
+                        let mb = dl as f64 / (1024.0 * 1024.0);
+                        let est = ((mb / 40.0) * 85.0).clamp(5.0, 88.0) as u8;
+                        (est, format!("{lbl_dl}{}... {:.1} MB", release.version, mb))
                     };
                     if let Ok(mut b) = inbox_p.lock() {
-                        b.update_progress = Some(txt);
+                        b.update_progress = Some((pct, txt));
                     }
                     PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
                 });
@@ -2286,7 +2319,14 @@ mod imp {
                 }
                 match res {
                     Ok(_) => {
-                        mgr.push_log(format!("Launched installer for {} — closing to update.", release.tag_name));
+                        if let Ok(mut b) = inbox.lock() {
+                            b.update_progress = Some((100u8, lbl_inst.to_string()));
+                        }
+                        PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
+                        mgr.push_log(format!(
+                            "Launched silent updater for {} — restarting.",
+                            release.tag_name
+                        ));
                         PostMessageW(hwnd_raw as Hwnd, WM_QUIT_FOR_UPDATE, 0, 0);
                     }
                     Err(e) => {
@@ -2744,8 +2784,10 @@ mod imp {
             WM_APP_UPDATE_PROGRESS => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    if let Some(txt) = st.inbox.lock().ok().and_then(|mut b| b.update_progress.take()) {
-                        st.set_text(st.lbl_footer_status, &txt);
+                    if let Some((pct, txt)) = st.inbox.lock().ok().and_then(|mut b| b.update_progress.take()) {
+                        st.set_text(st.lbl_update_status, &txt);
+                        SendMessageW(st.pb_update, PBM_SETPOS, pct as usize, 0);
+                        st.set_text(st.btn_check_update, &format!("{pct}%"));
                     }
                 }
                 0
@@ -2754,6 +2796,10 @@ mod imp {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     let tr = strings(st.lang);
+                    st.update_in_progress = false;
+                    ShowWindow(st.lbl_update_status, SW_HIDE);
+                    ShowWindow(st.pb_update, SW_HIDE);
+                    ShowWindow(st.lbl_footer_status, SW_SHOWNORMAL);
                     st.set_enabled(st.btn_check_update, true);
                     st.set_text(st.btn_check_update, tr.btn_check_updates);
                     if let Some(Err(e)) = st.inbox.lock().ok().and_then(|mut b| b.update_dl.take()) {
@@ -2838,7 +2884,7 @@ mod imp {
         unsafe {
             let icc = InitCommonControlsEx {
                 dw_size: size_of::<InitCommonControlsEx>() as u32,
-                dw_icc: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+                dw_icc: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,
             };
             InitCommonControlsEx(&icc);
 

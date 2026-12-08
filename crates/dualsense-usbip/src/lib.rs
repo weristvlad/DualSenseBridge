@@ -242,7 +242,7 @@ mod tests {
         let patched = patch_usb_output_0x02(&raw_out, &opts_cap, 90);
         assert_eq!(patched[37], 0x32);
 
-        // Verify narrow 2-sample gravel/footstep impulse at phase 7 (which 1-in-16 point sampling missed!)
+        // Verify narrow 2-sample gravel/footstep impulse at phase 7 passes cleanly through 16-tap Hann
         let mut impulse_pcm = vec![0u8; 512 * 8];
         let spike: i16 = 6000; // ~0.183 impulse on phase 7 & 8 only
         for idx in [7usize, 8usize] {
@@ -253,7 +253,25 @@ mod tests {
         audio_pipe.push_usb_4ch_pcm(&impulse_pcm, false);
         let (imp_hap, imp_sig) = audio_pipe.pop_haptic_frame_64_shaped(1.35, true);
         assert!(imp_sig, "narrow impulse spike at phase 7 must be captured");
-        assert!(imp_hap[0] >= 18, "footstep impulse should produce crisp i8 peak, got {}", imp_hap[0]);
+        assert!(imp_hap[0] >= 8, "footstep impulse should produce crisp i8 peak, got {}", imp_hap[0]);
+
+        // Verify continuous 80 Hz road-vibration sine decimation produces smooth alternating cycles without dropouts
+        audio_pipe.clear();
+        let mut road_pcm = vec![0u8; 2048 * 8]; // 42.67 ms @ 48 kHz = 128 @ 3 kHz frames
+        for i in 0..2048 {
+            let v = (2.0 * std::f32::consts::PI * 80.0 * (i as f32 / 48_000.0)).sin() * 0.65;
+            let s16 = (v * 32767.0) as i16;
+            let o = i * 8;
+            road_pcm[o + 4..o + 6].copy_from_slice(&s16.to_le_bytes());
+            road_pcm[o + 6..o + 8].copy_from_slice(&s16.to_le_bytes());
+        }
+        audio_pipe.push_usb_4ch_pcm(&road_pcm, false);
+        let (road_hap, road_sig) = audio_pipe
+            .pop_haptic_frames_if_ready(2, 1.0, true, false)
+            .expect("primed 2-frame road vibration must pop cleanly");
+        assert!(road_sig);
+        assert_eq!(road_hap.len(), 128);
+        assert!(road_hap.iter().any(|&v| v > 50) && road_hap.iter().any(|&v| v < -50));
 
         // Verify soft-knee footstep boost lifts quiet footsteps while keeping noise silent and explosions clean
         assert_eq!(shape_haptic_sample(0.001, 1.35, true), 0);
@@ -277,14 +295,78 @@ mod tests {
         assert_eq!(init_pkt[42], 0x00); // HapticLowPassFilter off
         assert!(verify_crc(SEED_BT_OUTPUT, &init_pkt));
 
-        // Verify active HD haptics guard strips stray zero-motor UseRumbleNotHaptics + ImprovedRumble polls
+        // Verify active HD haptics guard strips stray zero-motor AND real-signal non-zero rumble takeover polls
         let mut stray_poll = [0u8; 64];
         stray_poll[0] = 0x02;
         stray_poll[1] = 0x03; // EnableRumbleEmulation | UseRumbleNotHaptics
         stray_poll[39] = 0x0C; // UseRumbleNotHaptics2 | EnableImprovedRumbleEmulation
-        let guarded = patch_usb_output_0x02_ext(&stray_poll, &BridgeAudioOptions::default(), 80, true);
+        let guarded = patch_usb_output_0x02_ext(
+            &stray_poll,
+            &BridgeAudioOptions::default(),
+            80,
+            true,
+            false,
+            false,
+            false,
+        );
         assert_eq!(guarded[1] & 0x03, 0);
         assert_eq!(guarded[39] & 0x0C, 0);
+
+        let mut rumble_takeover = stray_poll;
+        rumble_takeover[3] = 40; // non-zero motor while Ch 3/4 HD haptics are live
+        rumble_takeover[4] = 40;
+        let guarded_live = patch_usb_output_0x02_ext(
+            &rumble_takeover,
+            &BridgeAudioOptions::default(),
+            80,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(guarded_live[1] & 0x03, 0);
+        assert_eq!(guarded_live[39] & 0x0C, 0);
+
+        // Verify strict speaker mute + overdrive clamp (0x64) without muting 3.5 mm headphones
+        let mut loud_game_out = [0u8; 64];
+        loud_game_out[0] = 0x02;
+        loud_game_out[1] = 0x20; // AllowSpeakerVolume
+        loud_game_out[6] = 0x7F; // overdrive > 0x64
+        loud_game_out[10] = 0x00; // unmuted
+        let muted_hp = patch_usb_output_0x02_ext(
+            &loud_game_out,
+            &BridgeAudioOptions::default(),
+            80,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(muted_hp[6], 0x64, "speaker gain must clamp to PS5 safe 0x64");
+        assert_eq!(muted_hp[10] & 0x20, 0x20, "SpeakerMute must be enforced");
+        assert_eq!(muted_hp[10] & 0x40, 0x00, "HeadphoneMute must stay off when 3.5mm plugged in");
+
+        // Verify speaker-off noise gate ignores -68 dBFS floor noise (12/32768) while waking on real audio
+        audio_pipe.clear();
+        let mut floor_noise = vec![0u8; 512 * 8];
+        for i in 0..512 {
+            let n16: i16 = if (i & 1) == 0 { 12 } else { -12 };
+            let o = i * 8;
+            floor_noise[o..o + 2].copy_from_slice(&n16.to_le_bytes());
+            floor_noise[o + 2..o + 4].copy_from_slice(&n16.to_le_bytes());
+        }
+        audio_pipe.push_usb_4ch_pcm(&floor_noise, true);
+        assert!(!audio_pipe.is_speaker_active(Duration::from_secs(1)));
+
+        let mut real_spk = vec![0u8; 512 * 8];
+        for i in 0..512 {
+            let s16 = (0.05 * 32767.0) as i16;
+            let o = i * 8;
+            real_spk[o..o + 2].copy_from_slice(&s16.to_le_bytes());
+            real_spk[o + 2..o + 4].copy_from_slice(&s16.to_le_bytes());
+        }
+        audio_pipe.push_usb_4ch_pcm(&real_spk, true);
+        assert!(audio_pipe.is_speaker_active(Duration::from_secs(1)));
 
         // Verify consistent pre-increment pkt_counter across 0x39 <-> 0x32 <-> 0x36 transitions
         let mut proto3 = BtProtocolState::new();

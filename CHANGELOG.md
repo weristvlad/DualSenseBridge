@@ -2,6 +2,20 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.1] - 2026-12-08
+
+### Fixed
+- **Continuous HD Haptics Road/Engine Vibration Crackle Elimination**:
+  - Replaced the nonlinear peak-hold 16:1 decimator with a normalized 16-tap **linear-phase Hann anti-aliasing decimator**, removing >1.5 kHz aliasing crackle during continuous driving/surface vibration.
+  - Added a **1-frame (10.67 ms) elastic priming cushion** and a **±0.4 ms/tick USB-vs-BT clock PLL** in `bt_audio_streamer_loop` + raised controller double-frame jitter buffer floor to `48` (new default `bt_buffer_length = 48`, `max_haptic_latency_ms = 60`), preventing mid-vibration VCM starvation and buffer drops.
+  - Fixed `bt_audio_streamer_loop` `slot_units` pacing after 1-frame fallbacks (eliminating 21.33 ms double-step underruns) and protected live Ch 3/4 HD haptics against non-zero classic rumble takeover polls.
+- **Bluetooth Speaker Crackling & Vibration-to-Speaker Leakage Fixes**:
+  - Raised speaker wake noise gate (`>= 4` samples > `-54 dBFS` or block peak > `-48 dBFS`), added a **4 ms fade-in/fade-out ramp**, `[-0.98, 0.98]` sinc clamp, Opus complexity `5`, and **SpeakerMute (`0x20`) 200 ms before** Opus stops.
+  - Clamped game speaker gain to DualSense's safe `0x64` ceiling and enforced hardware `SpeakerMute` (`0x20`) + `0` speaker volume whenever speaker is disabled, muted, or silent (without muting or clicking 3.5 mm headphones).
+  - Avoided mid-stream `0x36` + `0x32` audio holes by emitting single clean `0x36` packets whenever 1 Opus frame is ready.
+- **Silent In-App Auto-Updater with Progress Bar**:
+  - Downloading an update now streams live progress (`0..=100%`) on an in-app footer progress bar and runs the updater silently (`--update`, no Setup Wizard window) with automatic de-elevated relaunch.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

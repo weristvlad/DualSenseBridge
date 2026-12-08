@@ -281,6 +281,7 @@ mod imp {
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_OPTION_URL: u32 = 34;
     const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+    const SW_HIDE: i32 = 0;
     const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "winhttp")]
@@ -679,18 +680,23 @@ mod imp {
 
         let verb = wide("open");
         let path_w = wide_os(dest.as_os_str());
+        let params_w = wide("--update");
         let rc = unsafe {
             ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
                 path_w.as_ptr(),
+                params_w.as_ptr(),
                 null(),
-                null(),
-                SW_SHOWNORMAL,
+                SW_HIDE,
             )
         };
         if rc <= 32 {
-            return Err(format!("Failed launching installer (ShellExecuteW code {rc})."));
+            let _ = std::fs::remove_file(&dest);
+            if rc == 5 {
+                return Err("Update elevation (UAC) was cancelled or denied.".into());
+            }
+            return Err(format!("Failed launching silent updater (ShellExecuteW code {rc})."));
         }
         Ok(dest)
     }

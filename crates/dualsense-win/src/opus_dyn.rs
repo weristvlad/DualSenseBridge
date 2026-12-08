@@ -132,7 +132,7 @@ mod imp {
                 (self.encoder_ctl)(raw, OPUS_SET_EXPERT_FRAME_DURATION_REQUEST, OPUS_FRAMESIZE_10_MS) == 0
                     && (self.encoder_ctl)(raw, OPUS_SET_BITRATE_REQUEST, 200 * 8 * 100) == 0
                     && (self.encoder_ctl)(raw, OPUS_SET_VBR_REQUEST, 0) == 0
-                    && (self.encoder_ctl)(raw, OPUS_SET_COMPLEXITY_REQUEST, 0) == 0
+                    && (self.encoder_ctl)(raw, OPUS_SET_COMPLEXITY_REQUEST, 5) == 0
             };
             if !ok {
                 unsafe { (self.encoder_destroy)(raw) };
@@ -182,13 +182,17 @@ mod imp {
 
     impl DynOpusSpeakerEncoder {
         pub fn encode_480_stereo(&mut self, pcm_480: &[f32; 960]) -> Option<[u8; 200]> {
-            // Guard against libopus's pure-silence shortcut emitting <200B / TOC=0xF7 frames:
-            // inject inaudible -120 dBFS alternating 1e-6 dither if the frame is exact digital zero.
-            let all_zero = pcm_480.iter().all(|&s| s == 0.0);
+            // Guard against libopus's near-silence shortcut emitting <200B / TOC=0xF7 frames
+            // (including sinc filter tails): inject inaudible -108 dBFS alternating ±4e-6 dither if peak < 1e-4.
+            let mut peak = 0.0f32;
+            for &s in pcm_480.iter() {
+                peak = peak.max(s.abs());
+            }
             let mut dithered = [0.0f32; 960];
-            let src_ptr = if all_zero {
-                for (i, s) in dithered.iter_mut().enumerate() {
-                    *s = if (i & 1) == 0 { 1.0e-6 } else { -1.0e-6 };
+            let src_ptr = if peak < 1.0e-4 {
+                for (i, (&s, d)) in pcm_480.iter().zip(dithered.iter_mut()).enumerate() {
+                    let dit = if (i & 1) == 0 { 4.0e-6 } else { -4.0e-6 };
+                    *d = s + dit;
                 }
                 dithered.as_ptr()
             } else {
@@ -198,6 +202,17 @@ mod imp {
             let n = unsafe { (self.encode_float)(self.raw, src_ptr, 480, out.as_mut_ptr(), 200) };
             // DualSense strictly requires exact 200-byte single-frame 10 ms CBR CELT packets (TOC=0xF4).
             if n == 200 {
+                return Some(out);
+            }
+            // Retry once with stronger inaudible dither (±2e-5) so quiet frames are NEVER dropped mid-stream!
+            for (i, (&s, d)) in pcm_480.iter().zip(dithered.iter_mut()).enumerate() {
+                let dit = if (i & 1) == 0 { 2.0e-5 } else { -2.0e-5 };
+                *d = (s + dit).clamp(-0.98, 0.98);
+            }
+            let n2 = unsafe {
+                (self.encode_float)(self.raw, dithered.as_ptr(), 480, out.as_mut_ptr(), 200)
+            };
+            if n2 == 200 {
                 Some(out)
             } else {
                 None

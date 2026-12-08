@@ -348,12 +348,12 @@ mod win_setup {
 
     fn write_file_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let mut last_err = None;
-        for attempt in 0..10 {
+        for attempt in 0..15 {
             match fs::write(path, data) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 9 {
+                    if attempt < 14 {
                         thread::sleep(std::time::Duration::from_millis(200));
                     }
                 }
@@ -1358,13 +1358,20 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
     }
 
     pub fn run() {
-        let silent = std::env::args().any(|a| a == "--silent" || a == "/S" || a == "/VERYSILENT");
+        let is_update = std::env::args().any(|a| a == "--update");
+        let silent = is_update
+            || std::env::args().any(|a| a == "--silent" || a == "/S" || a == "/VERYSILENT");
+        let relaunch = is_update || std::env::args().any(|a| a == "--relaunch");
         if silent {
+            if is_update {
+                // Allow the running client time to close cleanly before replacing files
+                thread::sleep(std::time::Duration::from_millis(400));
+            }
             let res = run_install(
                 InstallOptions {
-                    install_usbip: true,
-                    install_hidhide: true,
-                    create_shortcuts: true,
+                    install_usbip: !is_update,
+                    install_hidhide: !is_update,
+                    create_shortcuts: !is_update,
                     start_with_windows: false,
                 },
                 |_, _| {},
@@ -1372,7 +1379,28 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c timeout /t 1 /nobreak >nul &
             if !res.ok {
                 std::process::exit(1);
             }
-            if res.reboot_needed {
+            if relaunch {
+                let app_exe = install_dir().join("DualSenseBridge.exe");
+                if Command::new("explorer.exe").arg(&app_exe).spawn().is_err() {
+                    let _ = Command::new(&app_exe).spawn();
+                }
+            }
+            if is_update {
+                if let Ok(self_exe) = std::env::current_exe() {
+                    let tmp_root = std::env::temp_dir().to_string_lossy().to_ascii_lowercase();
+                    let self_s = self_exe.to_string_lossy().to_ascii_lowercase();
+                    if self_s.starts_with(&tmp_root) {
+                        let _ = Command::new("cmd.exe")
+                            .raw_arg(format!(
+                                "/c timeout /t 2 /nobreak >nul & del /f /q \"{}\"",
+                                self_exe.display()
+                            ))
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                    }
+                }
+            }
+            if res.reboot_needed && !is_update {
                 std::process::exit(3010);
             }
             return;

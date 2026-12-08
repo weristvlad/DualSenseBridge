@@ -141,12 +141,14 @@ pub struct Strings {
     pub bt_buf_opts: [&'static str; 5],
     pub max_lat_opts: [&'static str; 5],
 
-    // Dialog titles
+    // Dialog titles & update progress
     pub dlg_update_title: &'static str,
     pub dlg_up_to_date: &'static str,
     pub dlg_no_releases: &'static str,
     pub dlg_update_avail_fmt: &'static str,
     pub dlg_update_fail_prefix: &'static str,
+    pub upd_downloading: &'static str,
+    pub upd_installing: &'static str,
 }
 
 pub const STR_EN: Strings = Strings {
@@ -271,15 +273,15 @@ pub const STR_EN: Strings = Strings {
     led_bright_opts: ["High (Bright)", "Medium", "Low (Dim)"],
     bt_buf_opts: [
         "32 (Ultra-Low Latency)",
-        "36 (Low Latency - Default)",
-        "48 (Balanced)",
+        "36 (Low Latency)",
+        "48 (Balanced - Default)",
         "64 (Weak BT Cushion)",
         "80 (Heavy Interference)",
     ],
     max_lat_opts: [
         "30 ms (Ultra-Low)",
-        "48 ms (Low - Default)",
-        "60 ms (Balanced)",
+        "48 ms (Low)",
+        "60 ms (Balanced - Default)",
         "85 ms (Weak BT)",
         "120 ms (Max Cushion)",
     ],
@@ -287,8 +289,10 @@ pub const STR_EN: Strings = Strings {
     dlg_update_title: "DualSense Bridge Updates",
     dlg_up_to_date: "You are already running the latest version",
     dlg_no_releases: "No GitHub releases published yet.",
-    dlg_update_avail_fmt: "Download and run the installer now? (DualSense Bridge will close during update.)",
+    dlg_update_avail_fmt: "Download and update silently now?\n(Shows progress at the bottom and restarts DualSense Bridge automatically.)",
     dlg_update_fail_prefix: "Could not check GitHub updates:",
+    upd_downloading: "Updating to v",
+    upd_installing: "Installing update & restarting...",
 };
 
 pub const STR_RU: Strings = Strings {
@@ -413,15 +417,15 @@ pub const STR_RU: Strings = Strings {
     led_bright_opts: ["Высокая", "Средняя", "Низкая"],
     bt_buf_opts: [
         "32 (Ультра-мин. задержка)",
-        "36 (Низкая — по умолч.)",
-        "48 (Сбалансированная)",
+        "36 (Низкая)",
+        "48 (Баланс — по умолч.)",
         "64 (Для слабого BT)",
         "80 (Сильные помехи)",
     ],
     max_lat_opts: [
         "30 мс (Ультра-мин.)",
-        "48 мс (Низкая — по умолч.)",
-        "60 мс (Баланс)",
+        "48 мс (Низкая)",
+        "60 мс (Баланс — по умолч.)",
         "85 мс (Слабый BT)",
         "120 мс (Макс. запас)",
     ],
@@ -429,8 +433,10 @@ pub const STR_RU: Strings = Strings {
     dlg_update_title: "Обновления DualSense Bridge",
     dlg_up_to_date: "У вас уже установлена последняя версия",
     dlg_no_releases: "На GitHub пока нет опубликованных релизов.",
-    dlg_update_avail_fmt: "Скачать и запустить установщик сейчас? (Приложение закроется на время обновления.)",
+    dlg_update_avail_fmt: "Скачать и обновить тихо сейчас?\n(Прогресс отобразится снизу, приложение перезапустится автоматически.)",
     dlg_update_fail_prefix: "Не удалось проверить обновления на GitHub:",
+    upd_downloading: "Обновление до v",
+    upd_installing: "Установка и перезапуск...",
 };
 
 pub fn strings(lang: Lang) -> &'static Strings {

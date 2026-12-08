@@ -956,11 +956,11 @@ impl BridgeManager {
         s.weak_bt_mode = false;
         s.speaker_enabled = true;
         s.double_frame_0x39 = true;
-        s.bt_buffer_length = 32;
-        s.max_haptic_latency_ms = 40;
+        s.bt_buffer_length = 48;
+        s.max_haptic_latency_ms = 60;
         s.mic_duplex_enabled = false;
         self.update_settings(s.clone());
-        self.push_log("Applied Low-Latency Bluetooth profile (Speaker + HD Haptics, buf 32)".into());
+        self.push_log("Applied Low-Latency Bluetooth profile (Speaker + HD Haptics, buf 48)".into());
         s
     }
 
@@ -1068,7 +1068,7 @@ impl BridgeManager {
             .unwrap_or(false);
         let haptics_active = self.audio_pipe.is_haptics_active(Duration::from_millis(1200));
         let haptics_peak_pct = self.audio_pipe.haptics_peak_percent();
-        let speaker_active = self.audio_pipe.is_speaker_active(Duration::from_millis(1200));
+        let speaker_active = self.audio_pipe.is_speaker_active(Duration::from_millis(450));
         let audio_drops = self.audio_pipe.drop_count();
 
         let Ok(mut g) = self.shared.lock() else {
@@ -1677,8 +1677,8 @@ impl BridgeManager {
                 queue_keepalive = true;
             }
 
-            if g.settings.mute_amp_when_silent {
-                // Only check silent-amp transition every ~250 ms (every 64 reports) to avoid lock churn
+            if g.settings.mute_amp_when_silent || !g.settings.speaker_enabled {
+                // Only check silent-amp / disabled-speaker transition every ~250 ms (every 64 reports)
                 let count = self.input_reports.load(Ordering::Relaxed);
                 if (count & 63) == 0 {
                     check_silent_mute = true;
@@ -1888,27 +1888,46 @@ impl BridgeManager {
                 self.sync_speaker_volume_to_bt(vol, muted);
             }
             if let Some((usb_buf, len)) = usb_item {
-                let (opts, bat) = {
+                let (opts, bat, hp_plugged) = {
                     let Ok(g) = self.shared.lock() else {
                         continue;
                     };
                     if g.active.is_none() {
                         continue;
                     }
-                    (g.settings.to_audio_options(), g.battery_percent)
+                    (g.settings.to_audio_options(), g.battery_percent, g.headphones_plugged)
                 };
-                let audio_streaming = self
+                let (audio_streaming, host_vol, host_muted) = self
                     .virtual_pad
                     .lock()
                     .ok()
-                    .and_then(|vp| vp.as_ref().map(|h| h.vds.is_audio_streaming()))
-                    .unwrap_or(false);
-                let haptics_active =
-                    audio_streaming || self.audio_pipe.is_haptics_active(Duration::from_secs(2));
+                    .and_then(|vp| {
+                        vp.as_ref().map(|h| {
+                            let (v, m) = h.vds.speaker_volume_and_mute();
+                            (h.vds.is_audio_streaming(), v, m)
+                        })
+                    })
+                    .unwrap_or((false, 100, false));
+                let real_haptics_signal =
+                    self.audio_pipe.is_haptics_active(Duration::from_millis(500));
+                let haptics_active = audio_streaming || real_haptics_signal;
+                let spk_active = self.audio_pipe.is_speaker_active(Duration::from_millis(450));
+                let force_mute_speaker = !opts.speaker_enabled
+                    || host_muted
+                    || host_vol == 0
+                    || (opts.mute_amp_when_silent && !spk_active);
                 let slice = &usb_buf[..len.min(64)];
                 let res = self.send_bt(|proto| {
                     proto
-                        .build_bt_0x31_from_usb_guarded(slice, &opts, bat, haptics_active)
+                        .build_bt_0x31_from_usb_guarded(
+                            slice,
+                            &opts,
+                            bat,
+                            haptics_active,
+                            real_haptics_signal,
+                            force_mute_speaker,
+                            hp_plugged,
+                        )
                         .to_vec()
                 });
                 if res.is_err() {
@@ -1955,7 +1974,7 @@ impl BridgeManager {
         if self.test_audio_busy.load(Ordering::Relaxed) {
             return;
         }
-        let spk_active = self.audio_pipe.is_speaker_active(Duration::from_millis(2500));
+        let spk_active = self.audio_pipe.is_speaker_active(Duration::from_millis(450));
         let target = {
             let Ok(mut g) = self.shared.lock() else {
                 return;
@@ -1964,6 +1983,7 @@ impl BridgeManager {
                 return;
             }
             let mute = host_muted
+                || vol == 0
                 || !g.settings.speaker_enabled
                 || (g.settings.mute_amp_when_silent && !spk_active);
             let mic_muted = g.last_input.mic_muted_hw;
@@ -1987,8 +2007,8 @@ impl BridgeManager {
     }
 
     /// Real-time 21.333 ms (`0x39`) / 10.667 ms (`0x36`/`0x32`) Bluetooth Audio & HD Haptics streamer.
-    /// Features Condvar instant-wake (zero idle busy-spin!), drift-free resync without double-sleep,
-    /// single-frame beat fallback, speaker onset pre-unmute, and weak-BT anti-burst pacing!
+    /// Features Condvar instant-wake (zero idle busy-spin!), exact single-frame `slot_units` pacing,
+    /// anti-hole `0x36` single-frame fallback, speaker mute-before-stop ordering, and weak-BT anti-burst pacing!
     fn bt_audio_streamer_loop(
         self: Arc<Self>,
         vds: Arc<VirtualDualSense>,
@@ -1998,14 +2018,15 @@ impl BridgeManager {
         let wait_timer = HighResWaitTimer::new();
 
         let mut origin = Instant::now();
-        let mut slot_index: u64 = 0;
+        let mut slot_units: u64 = 0; // Counted in 10.6667 ms (32_000_000 / 3 ns) units!
+        let mut drift_adj_ns: i64 = 0;
         let mut last_double_mode = true;
         let mut idle_ticks: u32 = 0;
         let mut streaming_active = false;
         let mut was_spk_busy = false;
         let mut last_write_end = Instant::now();
 
-        while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && self.stop.load(Ordering::Relaxed) == false {
             let (connected, opts, weak_bt, hp_plugged) = {
                 let Ok(g) = self.shared.lock() else {
                     break;
@@ -2026,7 +2047,8 @@ impl BridgeManager {
                         g.bt_audio_tx_active = false;
                     }
                 }
-                slot_index = 0;
+                slot_units = 0;
+                drift_adj_ns = 0;
                 idle_ticks = 0;
                 thread::sleep(Duration::from_millis(25));
                 continue;
@@ -2037,7 +2059,8 @@ impl BridgeManager {
 
             // Zero-CPU idle sleep when no audio/haptics stream is open and not keeping coils warm!
             if !stream_live && !streaming_active && !opts.mic_duplex_enabled {
-                slot_index = 0;
+                slot_units = 0;
+                drift_adj_ns = 0;
                 idle_ticks = 0;
                 was_spk_busy = false;
                 let _ = self.audio_pipe.wait_haptic_ready(1, Duration::from_millis(25));
@@ -2045,25 +2068,25 @@ impl BridgeManager {
             }
 
             let double_mode = opts.double_frame_0x39;
-            if double_mode != last_double_mode || slot_index == 0 {
+            if double_mode != last_double_mode || slot_units == 0 {
                 origin = Instant::now();
-                slot_index = 1;
+                slot_units = if double_mode { 2 } else { 1 };
+                drift_adj_ns = 0;
                 last_double_mode = double_mode;
             }
 
-            let period_num_ns: u64 = if double_mode { 64_000_000 } else { 32_000_000 };
-            let period_ns: u64 = period_num_ns / 3;
-            let due_ns: u64 = (slot_index * period_num_ns) / 3;
+            let period_ns: u64 = if double_mode { 64_000_000 / 3 } else { 32_000_000 / 3 };
+            let due_ns: u64 = (((slot_units * 32_000_000) / 3) as i64 + drift_adj_ns).max(0) as u64;
             let now_ns = origin.elapsed().as_nanos() as u64;
 
             // Resync cleanly if fallen behind by >1.5 periods (prevents 3-4 packet catch-up bursts on weak BT!)
-            // Reset slot_index = 0 BEFORE the += 1 below so we NEVER double-sleep 42.67 ms!
             if now_ns > due_ns + (period_ns * 3) / 2 {
                 if let Ok(mut g) = self.shared.lock() {
                     g.telemetry.record_audio_stall();
                 }
                 origin = Instant::now();
-                slot_index = 0;
+                slot_units = 0;
+                drift_adj_ns = 0;
             } else if due_ns > now_ns {
                 let wait_us = (due_ns - now_ns) / 1000;
                 if wait_us > 1_200 {
@@ -2073,7 +2096,6 @@ impl BridgeManager {
                     std::hint::spin_loop();
                 }
             }
-            slot_index += 1;
 
             // Minimum inter-write spacing guard on Weak BT so back-to-back writes never overflow HCI ACL
             if weak_bt {
@@ -2083,7 +2105,36 @@ impl BridgeManager {
                 }
             }
 
-            let frames_needed = if double_mode { 2 } else { 1 };
+            let spk_allowed = opts.speaker_enabled || test_busy;
+            let has_opus = spk_allowed && self.audio_pipe.has_opus_encoder();
+            let (opus_primed, opus_ready) = if has_opus {
+                (
+                    self.audio_pipe.is_opus_primed(),
+                    self.audio_pipe.opus_frames_ready(),
+                )
+            } else {
+                (false, 0)
+            };
+
+            // Avoid `0x36` + `0x32` mid-stream speaker audio hole: if double_mode only has 1 Opus frame ready,
+            // emit 1 clean `0x36` (1 haptic frame + 1 Opus frame, slot_units += 1) instead of splitting!
+            let mut frames_needed = if double_mode { 2 } else { 1 };
+            if double_mode && opus_primed && opus_ready == 1 {
+                frames_needed = 1;
+            }
+
+            // Soft USB-vs-BT clock PLL: gently nudge slot due time (±0.4 ms/tick) around the 1-frame cushion
+            // so continuous road vibration NEVER drifts into underruns or overflow!
+            if stream_live && streaming_active {
+                let avail_3k = self.audio_pipe.haptic_samples_3khz_ready();
+                let target = frames_needed * 32 + 32;
+                if avail_3k > target + 24 {
+                    drift_adj_ns = (drift_adj_ns - 400_000).max(-50_000_000);
+                } else if avail_3k < target.saturating_sub(16) && avail_3k >= frames_needed * 32 {
+                    drift_adj_ns = (drift_adj_ns + 400_000).min(50_000_000);
+                }
+            }
+
             let mut hap_pop = self.audio_pipe.pop_haptic_frames_if_ready(
                 frames_needed,
                 opts.haptics_gain,
@@ -2102,7 +2153,7 @@ impl BridgeManager {
                     true,
                 );
                 // Beat-phase fallback: if double_mode still only has 1 full frame ready, emit 1 frame instead of skipping 21.3 ms!
-                if hap_pop.is_none() && double_mode {
+                if hap_pop.is_none() && frames_needed == 2 {
                     hap_pop = self.audio_pipe.pop_haptic_frames_if_ready(
                         1,
                         opts.haptics_gain,
@@ -2127,24 +2178,26 @@ impl BridgeManager {
                 }
                 _ => {
                     if stream_live && self.audio_pipe.haptic_samples_3khz_ready() > 0 {
+                        slot_units += 1;
                         continue;
                     }
                     ([0i8; 64], [0i8; 64], frames_needed, false)
                 }
             };
 
-            let spk_allowed = opts.speaker_enabled || test_busy;
             let spk_busy =
-                spk_allowed && self.audio_pipe.is_speaker_active(Duration::from_millis(2500));
-            let has_activity = has_hap_sig || spk_busy || opts.mic_duplex_enabled;
+                spk_allowed && self.audio_pipe.is_speaker_active(Duration::from_millis(450));
+            let opus_tail_active =
+                has_opus && (opus_ready > 0 || self.audio_pipe.is_speaker_active(Duration::from_millis(650)));
+            let has_activity = has_hap_sig || spk_busy || opus_tail_active || opts.mic_duplex_enabled;
 
             if !has_activity {
                 idle_ticks += 1;
                 let idle_limit = if weak_bt {
-                    if double_mode { 22 } else { 44 } // ~470 ms fast sleep on weak BT
+                    if actual_frames >= 2 { 22 } else { 44 } // ~470 ms fast sleep on weak BT
                 } else if vds.is_audio_streaming() {
-                    if double_mode { 95 } else { 190 } // ~2.0 s warm VCM buffer on healthy BT
-                } else if double_mode {
+                    if actual_frames >= 2 { 95 } else { 190 } // ~2.0 s warm VCM buffer on healthy BT
+                } else if actual_frames >= 2 {
                     20
                 } else {
                     40
@@ -2167,6 +2220,8 @@ impl BridgeManager {
                             g.bt_audio_tx_active = false;
                         }
                     }
+                    slot_units = 0;
+                    drift_adj_ns = 0;
                     continue;
                 }
             } else {
@@ -2179,19 +2234,28 @@ impl BridgeManager {
                     g.bt_audio_tx_active = true;
                 }
             }
-            // Unmute speaker amp right on `spk_busy` rising edge BEFORE emitting 0x39/0x36 (zero clipped audio onset!)
-            if spk_busy && !was_spk_busy {
+            // Unmute right on rising edge AND mute right on falling edge (200 ms BEFORE Opus tail ends -> zero click!)
+            if spk_busy != was_spk_busy {
                 let (vol, muted) = vds.speaker_volume_and_mute();
                 self.sync_speaker_volume_to_bt(vol, muted);
             }
             was_spk_busy = spk_busy;
 
-            let emit_double = double_mode && actual_frames >= 2;
-            let opus_frames = if spk_allowed && self.audio_pipe.has_opus_encoder() {
+            let emit_double = actual_frames >= 2;
+            let opus_frames = if has_opus {
                 self.audio_pipe
                     .take_opus_frames(if emit_double { 2 } else { 1 })
             } else {
                 None
+            };
+
+            // Advance slot clock strictly by the number of 10.6667 ms frames actually emitted!
+            slot_units += if emit_double { 2 } else { 1 };
+            // Double-frame 47 Hz mode needs >= 48 controller jitter buffer so VCM never starves between 21.3 ms bursts
+            let eff_buf_len = if emit_double {
+                opts.bt_buffer_length.max(48)
+            } else {
+                opts.bt_buffer_length
             };
 
             let write_res = if emit_double {
@@ -2205,7 +2269,7 @@ impl BridgeManager {
                         self.send_bt(|proto| {
                             proto
                                 .build_bt_0x39(
-                                    opts.bt_buffer_length,
+                                    eff_buf_len,
                                     hp_plugged,
                                     opts.mic_duplex_enabled,
                                     &hap_128,
@@ -2219,7 +2283,7 @@ impl BridgeManager {
                         let r1 = self.send_bt(|proto| {
                             proto
                                 .build_bt_0x36(
-                                    opts.bt_buffer_length,
+                                    eff_buf_len,
                                     hp_plugged,
                                     opts.mic_duplex_enabled,
                                     &hap_a,
@@ -2230,7 +2294,7 @@ impl BridgeManager {
                         let _ = self.send_bt(|proto| {
                             proto
                                 .build_bt_0x32_haptics(
-                                    opts.bt_buffer_length,
+                                    eff_buf_len,
                                     opts.mic_duplex_enabled,
                                     &hap_b,
                                 )
@@ -2241,7 +2305,7 @@ impl BridgeManager {
                     _ => self.send_bt(|proto| {
                         proto
                             .build_bt_0x32_haptics(
-                                opts.bt_buffer_length,
+                                eff_buf_len,
                                 opts.mic_duplex_enabled,
                                 &hap_128,
                             )
@@ -2254,7 +2318,7 @@ impl BridgeManager {
                 self.send_bt(|proto| {
                     proto
                         .build_bt_0x36(
-                            opts.bt_buffer_length,
+                            eff_buf_len,
                             hp_plugged,
                             opts.mic_duplex_enabled,
                             &hap_a,
@@ -2266,7 +2330,7 @@ impl BridgeManager {
                 self.send_bt(|proto| {
                     proto
                         .build_bt_0x32_haptics(
-                            opts.bt_buffer_length,
+                            eff_buf_len,
                             opts.mic_duplex_enabled,
                             &hap_a,
                         )

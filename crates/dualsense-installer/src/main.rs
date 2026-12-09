@@ -594,7 +594,7 @@ Remove-Item -Recurse -Force 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uni
 Start-Process -FilePath 'cmd.exe' -ArgumentList '/c ping -n 3 127.0.0.1 >nul & rmdir /s /q "{dir_cmd}"' -WindowStyle Hidden
 "#,
             exe = exe_ps,
-            dir_cmd = dir.display().to_string().replace('%', "%%")
+            dir_cmd = dir.display().to_string().replace('\'', "''")
         );
         let _ = fs::write(&uninstall_ps1, uninst_script);
 
@@ -1469,18 +1469,40 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList '/c ping -n 3 127.0.0.1 >nul & r
             }
             if is_update {
                 if let Ok(self_exe) = std::env::current_exe() {
-                    let tmp_root = std::env::temp_dir().to_string_lossy().to_ascii_lowercase();
-                    let self_s = self_exe.to_string_lossy().to_ascii_lowercase();
+                    let canon_temp = std::fs::canonicalize(std::env::temp_dir())
+                        .ok()
+                        .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_ascii_lowercase());
+                    let canon_self = std::fs::canonicalize(&self_exe)
+                        .unwrap_or_else(|_| self_exe.clone())
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_ascii_lowercase();
+                    let in_temp_parent = self_exe
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case("temp"))
+                        .unwrap_or(false);
                     let fname = self_exe
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if self_s.starts_with(&tmp_root) && fname.starts_with("dualsensebridge-setup") {
-                        let escaped = self_exe.display().to_string().replace('%', "%%");
+                    if fname.starts_with("dualsensebridge-setup")
+                        && (canon_temp
+                            .as_deref()
+                            .map(|t| canon_self.starts_with(t))
+                            .unwrap_or(false)
+                            || in_temp_parent)
+                    {
+                        let raw_self = self_exe
+                            .display()
+                            .to_string()
+                            .trim_start_matches(r"\\?\")
+                            .to_string();
                         let _ = Command::new("cmd.exe")
                             .raw_arg(format!(
-                                "/c ping -n 4 127.0.0.1 >nul & del /f /q \"{escaped}\""
+                                "/c ping -n 4 127.0.0.1 >nul & del /f /q \"{raw_self}\""
                             ))
                             .creation_flags(CREATE_NO_WINDOW)
                             .spawn();

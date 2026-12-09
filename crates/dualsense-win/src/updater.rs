@@ -738,6 +738,15 @@ mod imp {
         let install_dir_str = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.display().to_string()))
+            .map(|s| {
+                let s = s.trim_start_matches(r"\\?\");
+                let s = if s.len() > 3 { s.trim_end_matches('\\') } else { s };
+                if s.ends_with('\\') {
+                    format!("{s}\\")
+                } else {
+                    s.to_string()
+                }
+            })
             .filter(|s| !s.is_empty());
         let params_str = if let Some(ref idir) = install_dir_str {
             format!("--update --wait-pid {pid} --install-dir \"{idir}\"")

@@ -36,8 +36,8 @@ public static class DualSenseAudioCfg {
         public ushort wReserved1;
         public ushort wReserved2;
         public ushort wReserved3;
-        public ulong data1;
-        public ulong data2;
+        public IntPtr data1;
+        public IntPtr data2;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -100,15 +100,15 @@ public static class DualSenseAudioCfg {
         [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
         [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
         [PreserveSig] int GetChannelCount(out uint pnChannelCount);
-        [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, Guid pguidEventContext);
-        [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
+        [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, IntPtr pguidEventContext);
         [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
         [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
-        [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, Guid pguidEventContext);
-        [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, Guid pguidEventContext);
+        [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, IntPtr pguidEventContext);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, IntPtr pguidEventContext);
         [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
         [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
-        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr pguidEventContext);
     }
 
     [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -131,10 +131,10 @@ public static class DualSenseAudioCfg {
 
     [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface ISimpleAudioVolume {
-        [PreserveSig] int SetMasterVolume(float fLevel, Guid EventContext);
+        [PreserveSig] int SetMasterVolume(float fLevel, IntPtr EventContext);
         [PreserveSig] int GetMasterVolume(out float pfLevel);
-        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid EventContext);
-        [PreserveSig] int GetMute(out bool pbMute);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr EventContext);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
     }
 
     [DllImport("ole32.dll")]
@@ -142,8 +142,8 @@ public static class DualSenseAudioCfg {
 
     static string ReadStr(IPropertyStore st, PROPERTYKEY key) {
         PROPVARIANT pv;
-        if (st.GetValue(ref key, out pv) >= 0 && pv.vt == 31 && pv.data1 != 0) {
-            string s = Marshal.PtrToStringUni((IntPtr)(long)pv.data1) ?? "";
+        if (st.GetValue(ref key, out pv) >= 0 && pv.vt == 31 && pv.data1 != IntPtr.Zero) {
+            string s = Marshal.PtrToStringUni(pv.data1) ?? "";
             PropVariantClear(ref pv);
             return s;
         }
@@ -158,13 +158,18 @@ public static class DualSenseAudioCfg {
         var policy = (IPolicyConfig)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_PolicyConfigClient));
 
         IMMDeviceCollection col;
-        enumerator.EnumAudioEndpoints(0, 1, out col);
+        int hrEnum = enumerator.EnumAudioEndpoints(0, 1, out col);
+        if (hrEnum < 0 || col == null) {
+            throw new COMException("EnumAudioEndpoints failed", hrEnum);
+        }
         uint count = 0;
         col.GetCount(out count);
 
         var PK_NAME = new PROPERTYKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
         var PK_DESC = new PROPERTYKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 2 };
+        var PK_IFACE = new PROPERTYKEY { fmtid = new Guid("026E516E-B814-414B-83CD-856D6FEF4822"), pid = 2 };
         var PK_INST = new PROPERTYKEY { fmtid = new Guid("78C34FC8-104A-4ACA-9EA4-524D52996E57"), pid = 256 };
+        var PK_PNP = new PROPERTYKEY { fmtid = new Guid("B3F8FA53-0004-438E-9003-51A46E139BFC"), pid = 2 };
         var PK_PHYS = new PROPERTYKEY { fmtid = new Guid("1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E"), pid = 3 };
         var PK_SYSFX = new PROPERTYKEY { fmtid = new Guid("1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E"), pid = 5 };
         var PK_FULL = new PROPERTYKEY { fmtid = new Guid("1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E"), pid = 6 };
@@ -180,34 +185,39 @@ public static class DualSenseAudioCfg {
             dwChannelMask = 0x33, SubFormat = new Guid("00000003-0000-0010-8000-00AA00389B71")
         };
 
-        var pvQuad = new PROPVARIANT { vt = 19, data1 = 0x33 };
-        var pvOne = new PROPVARIANT { vt = 19, data1 = 1 };
-        int endpoints = 0, sessions = 0;
+        var pvQuad = new PROPVARIANT { vt = 19, data1 = (IntPtr)0x33 };
+        var pvOne = new PROPVARIANT { vt = 19, data1 = (IntPtr)1 };
+        int endpoints = 0, sessions = 0, lastErrHr = 0;
 
         for (uint i = 0; i < count; i++) {
             IMMDevice dev;
             if (col.Item(i, out dev) < 0 || dev == null) continue;
-            string id; dev.GetId(out id);
+            string id;
+            if (dev.GetId(out id) < 0 || string.IsNullOrEmpty(id)) continue;
             IPropertyStore st;
             if (dev.OpenPropertyStore(0, out st) < 0 || st == null) continue;
-            string name = ReadStr(st, PK_NAME), desc = ReadStr(st, PK_DESC), inst = ReadStr(st, PK_INST);
-            string instUp = inst.ToUpperInvariant();
+            string name = ReadStr(st, PK_NAME), desc = ReadStr(st, PK_DESC), iface = ReadStr(st, PK_IFACE);
+            string instUp = (ReadStr(st, PK_INST) + " " + ReadStr(st, PK_PNP)).ToUpperInvariant();
             bool match = (instUp.Contains("VID_054C") && (instUp.Contains("PID_0CE6") || instUp.Contains("PID_0DF2")))
-                      || desc.ToLowerInvariant().Contains("dualsense")
+                      || (desc + " " + iface).ToLowerInvariant().Contains("dualsense")
                       || name.ToLowerInvariant().Contains("dualsense");
             if (!match) continue;
 
-            int hr = policy.SetDeviceFormat(id, ref fmtPcm, ref fmtFlt);
-            if (hr < 0) policy.SetDeviceFormat(id, ref fmtPcm, ref fmtPcm);
+            policy.SetPropertyValue(id, true, ref PK_SYSFX, ref pvOne);
             policy.SetPropertyValue(id, false, ref PK_PHYS, ref pvQuad);
             policy.SetPropertyValue(id, false, ref PK_FULL, ref pvQuad);
-            policy.SetPropertyValue(id, true, ref PK_SYSFX, ref pvOne);
+            int hr = policy.SetDeviceFormat(id, ref fmtPcm, ref fmtFlt);
+            if (hr < 0) hr = policy.SetDeviceFormat(id, ref fmtPcm, ref fmtPcm);
+            if (hr < 0) {
+                lastErrHr = hr;
+                continue;
+            }
 
             object epVolObj;
             var iidEpVol = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
             if (dev.Activate(ref iidEpVol, 23, IntPtr.Zero, out epVolObj) >= 0 && epVolObj is IAudioEndpointVolume epVol) {
-                epVol.SetMute(false, Guid.Empty);
-                epVol.SetMasterVolumeLevelScalar(1.0f, Guid.Empty);
+                epVol.SetMute(false, IntPtr.Zero);
+                epVol.SetMasterVolumeLevelScalar(1.0f, IntPtr.Zero);
             }
 
             object smObj;
@@ -215,13 +225,15 @@ public static class DualSenseAudioCfg {
             if (dev.Activate(ref iidSm2, 23, IntPtr.Zero, out smObj) >= 0 && smObj is IAudioSessionManager2 sm2) {
                 IAudioSessionEnumerator sEnum;
                 if (sm2.GetSessionEnumerator(out sEnum) >= 0 && sEnum != null) {
-                    int sCount; sEnum.GetCount(out sCount);
-                    for (int s = 0; s < sCount; s++) {
-                        IAudioSessionControl sc;
-                        if (sEnum.GetSession(s, out sc) >= 0 && sc is ISimpleAudioVolume sav) {
-                            sav.SetMute(false, Guid.Empty);
-                            sav.SetMasterVolume(1.0f, Guid.Empty);
-                            sessions++;
+                    int sCount;
+                    if (sEnum.GetCount(out sCount) >= 0) {
+                        for (int s = 0; s < sCount; s++) {
+                            IAudioSessionControl sc;
+                            if (sEnum.GetSession(s, out sc) >= 0 && sc is ISimpleAudioVolume sav) {
+                                sav.SetMute(false, IntPtr.Zero);
+                                sav.SetMasterVolume(1.0f, IntPtr.Zero);
+                                sessions++;
+                            }
                         }
                     }
                 }
@@ -231,6 +243,9 @@ public static class DualSenseAudioCfg {
         }
 
         if (endpoints == 0) {
+            if (lastErrHr < 0) {
+                throw new COMException("Failed configuring DualSense audio format (run elevated without -NoElevate).", lastErrHr);
+            }
             throw new InvalidOperationException("No active DualSense audio endpoint found. Attach DualSense via DualSense Bridge first.");
         }
         return string.Format("OK: {0} endpoint(s) set to Quadraphonic 4ch 48kHz / Enhancements OFF / 100%, {1} mixer session(s) updated.", endpoints, sessions);

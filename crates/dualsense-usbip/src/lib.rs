@@ -409,4 +409,167 @@ mod tests {
         drop(s);
         srv.stop();
     }
+
+    #[test]
+    fn test_v024_decoupled_opus_idle_wait_and_protocol_guards() {
+        // 1. Decoupled fast PCM ingestion + drain_speaker_encoder produces both haptics and Opus
+        let pipe = BridgeAudioPipeline::new(
+            60,
+            Some(Box::new(|_pcm| {
+                let mut f = [0u8; 200];
+                f[0] = 0xF4;
+                Some(f)
+            })),
+        );
+        let mut pcm = vec![0u8; 1024 * 8];
+        for i in 0..1024 {
+            let s16 = ((i as f32 * 0.08).sin() * 14000.0) as i16;
+            let o = i * 8;
+            pcm[o..o + 2].copy_from_slice(&s16.to_le_bytes());
+            pcm[o + 2..o + 4].copy_from_slice(&s16.to_le_bytes());
+            pcm[o + 4..o + 6].copy_from_slice(&s16.to_le_bytes());
+            pcm[o + 6..o + 8].copy_from_slice(&s16.to_le_bytes());
+        }
+        pipe.push_usb_4ch_pcm_fast(&pcm, true);
+        assert_eq!(pipe.opus_frames_ready(), 0, "urb_loop fast push must defer Opus encode");
+        assert!(pipe.drain_speaker_encoder(true));
+        assert_eq!(pipe.opus_frames_ready(), 2);
+        // Unprimed take_opus_frames(1) succeeds at 2 queued frames (eliminating double_mode 4-frame startup overshoot)
+        assert!(pipe.take_opus_frames(1).is_some());
+        pipe.push_usb_4ch_pcm_fast(&pcm[..512 * 8], true);
+        assert!(pipe.drain_speaker_encoder(true));
+        assert_eq!(pipe.opus_frames_ready(), 2);
+        assert!(pipe.take_opus_frames(2).is_some());
+
+        // 2. trim_haptics_to(0) clears primed and wait_for_audio_activity respects timeout cleanly
+        let (hap_pop, hap_len, _) = pipe
+            .pop_haptic_frames_if_ready(1, 32, 1.0, true, false)
+            .expect("should prime and pop");
+        assert_eq!(hap_len, 64);
+        assert_eq!(hap_pop.len(), 128);
+        assert!(pipe.is_haptics_primed());
+        pipe.trim_haptics_to(0);
+        assert!(!pipe.is_haptics_primed());
+        assert_eq!(pipe.haptic_samples_3khz_ready(), 0);
+        pipe.clear();
+        assert!(!pipe.wait_for_audio_activity(true, Duration::from_millis(12)));
+        pipe.push_usb_4ch_pcm_fast(&pcm[..512 * 8], true);
+        assert!(pipe.wait_for_audio_activity(true, Duration::from_millis(2)));
+
+        // 3. Lightbar override clears ResetLights (0x08) and Setup-LightOn conflict
+        let mut reset_pkt = [0u8; 64];
+        reset_pkt[0] = 0x02;
+        reset_pkt[2] = 0x08; // ResetLights
+        reset_pkt[39] = 0x02; // AllowLightbarSetup
+        reset_pkt[42] = 0x01; // LightOn
+        let mut opts_rgb = BridgeAudioOptions::default();
+        opts_rgb.lightbar_mode = LightbarMode::StaticRgb(10, 200, 255);
+        let patched_rgb = patch_usb_output_0x02_ext(
+            &reset_pkt,
+            &opts_rgb,
+            80,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(patched_rgb[2] & 0x08, 0, "StaticRgb must clear ResetLights");
+        assert_eq!(patched_rgb[2] & 0x04, 0x04);
+        assert_eq!(patched_rgb[39] & 0x02, 0);
+
+        opts_rgb.lightbar_mode = LightbarMode::BatteryGradient;
+        let patched_bat = patch_usb_output_0x02_ext(
+            &reset_pkt,
+            &opts_rgb,
+            15,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(patched_bat[2] & 0x08, 0, "BatteryGradient must clear ResetLights");
+        assert_eq!(patched_bat[45], 255);
+
+        // 4. 0x36 embedded state preserves classic rumble when real_haptics_signal=false and strips when true
+        let mut rumble_out = [0u8; 64];
+        rumble_out[0] = 0x02;
+        rumble_out[1] = 0x03;
+        rumble_out[3] = 120;
+        rumble_out[4] = 90;
+        let mut proto = BtProtocolState::new();
+        let pkt_keep = proto.build_bt_0x36_embedded_usb_state_full(
+            &rumble_out,
+            &BridgeAudioOptions::default(),
+            80,
+            false,
+            false,
+            false,
+            false,
+            48,
+            false,
+            &[0i8; 64],
+            Some(&[0xF4u8; 200]),
+        );
+        // Embedded 0x02 SetStateData begins at pkt[13] (pkt[11]=0x90 tag, pkt[12]=63 len)
+        assert_ne!(pkt_keep[13] & 0x03, 0, "classic rumble must pass during speaker-only audio");
+        let pkt_strip = proto.build_bt_0x36_embedded_usb_state_full(
+            &rumble_out,
+            &BridgeAudioOptions::default(),
+            80,
+            false,
+            false,
+            false,
+            false,
+            48,
+            true,
+            &[0i8; 64],
+            Some(&[0xF4u8; 200]),
+        );
+        assert_eq!(pkt_strip[13] & 0x03, 0, "classic rumble must strip while VCM haptics are active");
+
+        // 5. Superseded OP_REQ_IMPORT cleanly shuts down old client without stealing new session HID IN reports
+        let vds = Arc::new(VirtualDualSense::new(
+            "1-1",
+            false,
+            VirtualDualSenseHooks::default(),
+        ));
+        let mut srv = UsbIpServer::start(0, Arc::clone(&vds), |_| {}, |_| {}).unwrap();
+        let addr = srv.local_addr();
+
+        let connect_import = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mut imp = [0u8; 40];
+            imp[0..2].copy_from_slice(&USBIP_VERSION.to_be_bytes());
+            imp[2..4].copy_from_slice(&OP_REQ_IMPORT.to_be_bytes());
+            imp[8..11].copy_from_slice(b"1-1");
+            s.write_all(&imp).unwrap();
+            let mut rep = [0u8; 8 + 312];
+            s.read_exact(&mut rep).unwrap();
+            assert_eq!(u16::from_be_bytes([rep[2], rep[3]]), OP_REP_IMPORT);
+            s
+        };
+
+        let mut old_s = connect_import();
+        let mut new_s = connect_import();
+        old_s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut eof_buf = [0u8; 16];
+        let old_res = old_s.read(&mut eof_buf);
+        assert!(matches!(old_res, Ok(0) | Err(_)), "superseded session must be closed");
+
+        let mut in_pkt = [0u8; 64];
+        in_pkt[0] = 0x01;
+        in_pkt[1] = 0xAB;
+        vds.push_input(in_pkt);
+        let (st, got_in) = submit_urb(&mut new_s, 1, true, EP_HID_IN, [0; 8], &[], 64);
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(got_in[1], 0xAB);
+
+        drop(new_s);
+        drop(old_s);
+        srv.stop();
+    }
 }

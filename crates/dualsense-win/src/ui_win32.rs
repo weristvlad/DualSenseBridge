@@ -184,6 +184,7 @@ mod imp {
     const MB_YESNO: u32 = 0x0004;
     const MB_ICONINFORMATION: u32 = 0x0040;
     const MB_ICONWARNING: u32 = 0x0030;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
     const IDYES: i32 = 6;
 
     const TRANSPARENT: i32 = 1;
@@ -2300,7 +2301,7 @@ mod imp {
         let inbox = Arc::clone(&st.inbox);
         let dlg_audio_title = strings(st.lang).dlg_audio_title.to_string();
         let hwnd_raw = hwnd as usize;
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("ds-win-action".into())
             .spawn(move || {
                 match action {
@@ -2332,7 +2333,11 @@ mod imp {
                     PostMessageW(hwnd_raw as Hwnd, WM_APP_ACTION_DONE, 0, 0);
                 }
             })
-            .ok();
+            .is_err()
+        {
+            st.action_in_progress = false;
+            refresh_live_status(hwnd, st);
+        }
     }
 
     unsafe fn spawn_driver_install(hwnd: Hwnd, st: &mut UiState) {
@@ -2347,7 +2352,7 @@ mod imp {
         let alive = Arc::clone(&st.alive);
         let inbox = Arc::clone(&st.inbox);
         let hwnd_raw = hwnd as usize;
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("ds-win-install-deps".into())
             .spawn(move || {
                 let res = mgr.install_missing_drivers();
@@ -2358,7 +2363,11 @@ mod imp {
                     PostMessageW(hwnd_raw as Hwnd, WM_APP_DRIVER_DONE, 0, 0);
                 }
             })
-            .ok();
+            .is_err()
+        {
+            st.driver_install_in_progress = false;
+            refresh_live_status(hwnd, st);
+        }
     }
 
     unsafe fn spawn_update_check(hwnd: Hwnd, st: &mut UiState, silent: bool) {
@@ -2368,8 +2377,8 @@ mod imp {
         {
             return;
         }
+        let tr = strings(st.lang);
         if !silent {
-            let tr = strings(st.lang);
             st.set_enabled(st.btn_check_update, false);
             st.set_text(st.btn_check_update, tr.btn_checking_updates);
         }
@@ -2378,7 +2387,7 @@ mod imp {
         let inbox = Arc::clone(&st.inbox);
         let hwnd_raw = hwnd as usize;
 
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("ds-win-updater".into())
             .spawn(move || {
                 if silent {
@@ -2404,7 +2413,14 @@ mod imp {
                 }
                 PostMessageW(hwnd_raw as Hwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
             })
-            .ok();
+            .is_err()
+        {
+            UPDATE_BUSY.store(false, Ordering::SeqCst);
+            if !silent {
+                st.set_enabled(st.btn_check_update, true);
+                st.set_text(st.btn_check_update, tr.btn_check_updates);
+            }
+        }
     }
 
     unsafe fn start_update_download(hwnd: Hwnd, st: &mut UiState, release: ReleaseInfo) {
@@ -2425,7 +2441,7 @@ mod imp {
         st.set_enabled(st.btn_check_update, false);
         st.set_text(st.btn_check_update, "0%");
 
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("ds-win-update-dl".into())
             .spawn(move || {
                 let alive_p = Arc::clone(&alive);
@@ -2475,7 +2491,16 @@ mod imp {
                     }
                 }
             })
-            .ok();
+            .is_err()
+        {
+            UPDATE_BUSY.store(false, Ordering::SeqCst);
+            st.update_in_progress = false;
+            ShowWindow(st.lbl_update_status, SW_HIDE);
+            ShowWindow(st.pb_update, SW_HIDE);
+            ShowWindow(st.lbl_footer_status, SW_SHOWNORMAL);
+            st.set_enabled(st.btn_check_update, true);
+            st.set_text(st.btn_check_update, tr.btn_check_updates);
+        }
     }
 
     unsafe fn handle_update_check_done(hwnd: Hwnd, ptr: *mut UiState) {
@@ -2648,8 +2673,10 @@ mod imp {
     ) -> Lresult {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UiState;
         if !ptr.is_null() {
-            let st = &mut *ptr;
-            if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+            // Read field via raw pointer so re-entrant Win32 callbacks never alias `&mut UiState`
+            let tcm = (*ptr).taskbar_created_msg;
+            if tcm != 0 && msg == tcm {
+                let st = &mut *ptr;
                 st.tray_added = false;
                 let _ = add_tray_icon(hwnd, st);
                 return 0;
@@ -2668,24 +2695,26 @@ mod imp {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     let new_dpi = (wparam & 0xFFFF) as u32;
-                    st.set_dpi(new_dpi);
-                    let suggested = lparam as *const Rect;
-                    let style =
-                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-                    let (ow, oh) = calc_outer_window_size(style, new_dpi);
-                    if !suggested.is_null() {
-                        let r = *suggested;
-                        SetWindowPos(
-                            hwnd,
-                            null_mut(),
-                            r.left,
-                            r.top,
-                            ow,
-                            oh,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                    if new_dpi >= 72 {
+                        st.set_dpi(new_dpi);
+                        let suggested = lparam as *const Rect;
+                        let style =
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+                        let (ow, oh) = calc_outer_window_size(style, new_dpi);
+                        if !suggested.is_null() {
+                            let r = *suggested;
+                            SetWindowPos(
+                                hwnd,
+                                null_mut(),
+                                r.left,
+                                r.top,
+                                ow,
+                                oh,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        InvalidateRect(hwnd, null(), 1);
                     }
-                    InvalidateRect(hwnd, null(), 1);
                 }
                 0
             }
@@ -2911,22 +2940,28 @@ mod imp {
                     refresh_live_status(hwnd, st);
                 }
                 if let Some((title, res)) = modal {
+                    let owner = if IsWindowVisible(hwnd) != 0 {
+                        hwnd
+                    } else {
+                        null_mut()
+                    };
+                    let fg = if owner.is_null() { MB_SETFOREGROUND } else { 0 };
                     let title_w = wide(&title);
                     match res {
                         Ok(msg) => {
                             MessageBoxW(
-                                hwnd,
+                                owner,
                                 wide(&msg).as_ptr(),
                                 title_w.as_ptr(),
-                                MB_OK | MB_ICONINFORMATION,
+                                MB_OK | MB_ICONINFORMATION | fg,
                             );
                         }
                         Err(e) => {
                             MessageBoxW(
-                                hwnd,
+                                owner,
                                 wide(&e).as_ptr(),
                                 title_w.as_ptr(),
-                                MB_OK | MB_ICONWARNING,
+                                MB_OK | MB_ICONWARNING | fg,
                             );
                         }
                     }
@@ -2945,15 +2980,31 @@ mod imp {
                     }
                 }
                 if let Some((r, dlg_title)) = modal {
+                    let owner = if IsWindowVisible(hwnd) != 0 {
+                        hwnd
+                    } else {
+                        null_mut()
+                    };
+                    let fg = if owner.is_null() { MB_SETFOREGROUND } else { 0 };
                     let title = wide(dlg_title);
                     match r {
                         Ok(out) => {
                             let body = wide(&out.message);
-                            MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                            MessageBoxW(
+                                owner,
+                                body.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION | fg,
+                            );
                         }
                         Err(e) => {
                             let body = wide(&e);
-                            MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+                            MessageBoxW(
+                                owner,
+                                body.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONWARNING | fg,
+                            );
                         }
                     }
                 }
@@ -3002,11 +3053,17 @@ mod imp {
                     }
                 }
                 if let Some((e, title)) = err_modal {
+                    let owner = if IsWindowVisible(hwnd) != 0 {
+                        hwnd
+                    } else {
+                        null_mut()
+                    };
+                    let fg = if owner.is_null() { MB_SETFOREGROUND } else { 0 };
                     MessageBoxW(
-                        hwnd,
+                        owner,
                         wide(&e).as_ptr(),
                         wide(title).as_ptr(),
-                        MB_OK | MB_ICONWARNING,
+                        MB_OK | MB_ICONWARNING | fg,
                     );
                 }
                 0
@@ -3062,6 +3119,7 @@ mod imp {
                     remove_tray_icon(hwnd, st);
                     st.alive.store(false, Ordering::SeqCst);
                 }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 0
             }

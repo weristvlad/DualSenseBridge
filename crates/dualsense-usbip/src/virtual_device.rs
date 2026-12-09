@@ -159,6 +159,13 @@ impl IsoScheduler {
         }
     }
 
+    fn reset_endpoint(&self, ep_key: u8) {
+        let (lock, _) = &*self.state;
+        if let Ok(mut q) = lock.lock() {
+            q.next_due_us.remove(&ep_key);
+        }
+    }
+
     fn cancel(&self, seq: u32) -> bool {
         let (lock, _) = &*self.state;
         if let Ok(mut q) = lock.lock() {
@@ -202,6 +209,16 @@ impl IsoScheduler {
             if guard.stopped {
                 return;
             }
+            while let Some(top) = guard.heap.peek() {
+                if !guard.active_seqs.contains(&top.seq) {
+                    guard.heap.pop();
+                } else {
+                    break;
+                }
+            }
+            if guard.heap.is_empty() {
+                continue;
+            }
             let due_us = match guard.heap.peek() {
                 Some(it) => it.due_us,
                 None => continue,
@@ -209,10 +226,13 @@ impl IsoScheduler {
             let now_us = origin.elapsed().as_micros() as u64;
             if due_us > now_us {
                 let wait_us = due_us - now_us;
-                if wait_us > 350 {
-                    let sleep_us = wait_us - 250;
-                    let _ = cvar.wait_timeout(guard, Duration::from_micros(sleep_us));
-                    continue;
+                // Floor-ms wait with 1.2 ms margin so Windows WaitOnAddress ms-rounding never overshoots `due_us`
+                if wait_us > 2_200 {
+                    let sleep_ms = (wait_us - 1_200) / 1000;
+                    if sleep_ms > 0 {
+                        let _ = cvar.wait_timeout(guard, Duration::from_millis(sleep_ms));
+                        continue;
+                    }
                 }
                 drop(guard);
                 while (origin.elapsed().as_micros() as u64) < due_us {
@@ -426,8 +446,14 @@ impl VirtualDualSense {
                     }
                     if itf == 1 {
                         self.audio_streaming.store(alt != 0, AtomicOrd::Relaxed);
+                        if alt == 0 {
+                            self.iso.reset_endpoint(EP_AUDIO_OUT);
+                        }
                     } else if itf == 2 {
                         self.mic_streaming.store(alt != 0, AtomicOrd::Relaxed);
+                        if alt == 0 {
+                            self.iso.reset_endpoint(EP_MIC_IN | 0x80);
+                        }
                     }
                     (self.hooks.interface_changed)(itf, alt);
                 }
@@ -465,7 +491,7 @@ impl VirtualDualSense {
             0x09 => {
                 // SET_REPORT (Control Pipe Output Report 0x02 or Feature Report)
                 if report_type == 2 && (report_id == 0x02 || report_id == 0x00) && !out_data.is_empty() {
-                    // Distinguish prefixed USB Report 0x02 (48B DS5 / 64B Edge, or Edge 63B starting with 0x02)
+                    // Distinguish prefixed USB Report 0x02 (48B DS5 / 64B Edge)
                     // from unprefixed SetStateData payload (47B DS5 / 63B Edge) whose valid_flag0 happens to equal 0x02.
                     let expected_body = if self.edge { 63 } else { 47 };
                     let already_prefixed = out_data[0] == 0x02
@@ -608,38 +634,30 @@ impl UsbIpDevice for VirtualDualSense {
 
         if urb.is_iso() {
             if !urb.dir_in && ep == EP_AUDIO_OUT {
-                // Coalesce all contiguous/fragmented ISO packets in this URB into 1 push call (10x fewer locks!)
-                let mut stack = [0u8; 8192];
+                // Fast zero-copy contiguity scan over ISO descriptors before any heap/stack copy
                 let mut total = 0usize;
-                let mut heap: Option<Vec<u8>> = None;
                 let mut is_contiguous = true;
                 for pkt in &urb.iso_packets {
                     let end = (pkt.offset + pkt.length).min(urb.out_data.len());
                     if pkt.offset < end {
-                        let chunk = &urb.out_data[pkt.offset..end];
                         if pkt.offset != total {
                             is_contiguous = false;
                         }
-                        if heap.is_none() && total + chunk.len() <= stack.len() {
-                            stack[total..total + chunk.len()].copy_from_slice(chunk);
-                        } else {
-                            let h = heap.get_or_insert_with(|| {
-                                let mut v = Vec::with_capacity((total + chunk.len()).max(16384));
-                                v.extend_from_slice(&stack[..total]);
-                                v
-                            });
-                            h.extend_from_slice(chunk);
-                        }
-                        total += chunk.len();
+                        total += end - pkt.offset;
                     }
                 }
                 if total > 0 {
-                    if let Some(ref h) = heap {
-                        (self.hooks.audio_out_4ch)(h);
-                    } else if is_contiguous && total <= urb.out_data.len() {
+                    if is_contiguous && total <= urb.out_data.len() {
                         (self.hooks.audio_out_4ch)(&urb.out_data[..total]);
                     } else {
-                        (self.hooks.audio_out_4ch)(&stack[..total]);
+                        let mut gathered = Vec::with_capacity(total);
+                        for pkt in &urb.iso_packets {
+                            let end = (pkt.offset + pkt.length).min(urb.out_data.len());
+                            if pkt.offset < end {
+                                gathered.extend_from_slice(&urb.out_data[pkt.offset..end]);
+                            }
+                        }
+                        (self.hooks.audio_out_4ch)(&gathered);
                     }
                 }
             }

@@ -1,7 +1,7 @@
 //! Pure-Rust USB/IP 1.1.1 Server compatible with Windows `usbip-win2` and Linux `vhci-hcd`.
 //! All protocol fields are big-endian per Linux `Documentation/usb/usbip_protocol.rst`.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -225,6 +225,7 @@ impl UsbIpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let active_gen = Arc::new(AtomicU64::new(0));
+        let active_import: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let on_log = Arc::new(on_log);
         let on_attach = Arc::new(on_attach);
         let clients = Arc::new(Mutex::new(Vec::<ClientSlot>::new()));
@@ -246,12 +247,13 @@ impl UsbIpServer {
                             let dev = Arc::clone(&device);
                             let st = Arc::clone(&stop_bg);
                             let gen_ref = Arc::clone(&active_gen);
+                            let imp_ref = Arc::clone(&active_import);
                             let log = Arc::clone(&on_log);
                             let att = Arc::clone(&on_attach);
                             if let Ok(ch) = thread::Builder::new()
                                 .name("usbip-client".into())
                                 .spawn(move || {
-                                    handle_client(stream, dev, st, gen_ref, log, att);
+                                    handle_client(stream, dev, st, gen_ref, imp_ref, log, att);
                                 })
                             {
                                 if let Ok(mut list) = clients_bg.lock() {
@@ -323,6 +325,7 @@ fn handle_client<D: UsbIpDevice>(
     device: Arc<D>,
     stop: Arc<AtomicBool>,
     active_gen: Arc<AtomicU64>,
+    active_import: Arc<Mutex<Option<TcpStream>>>,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
     on_attach: Arc<dyn Fn(bool) + Send + Sync>,
 ) {
@@ -341,7 +344,7 @@ fn handle_client<D: UsbIpDevice>(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
     let mut hdr = [0u8; 8];
-    if read_exact_stoppable(&mut stream, &mut hdr, &stop).is_err() {
+    if read_exact_stoppable(&mut stream, &mut hdr, &stop, None).is_err() {
         return;
     }
 
@@ -357,7 +360,7 @@ fn handle_client<D: UsbIpDevice>(
         }
         OP_REQ_IMPORT => {
             let mut bus_buf = [0u8; 32];
-            if read_exact_stoppable(&mut stream, &mut bus_buf, &stop).is_err() {
+            if read_exact_stoppable(&mut stream, &mut bus_buf, &stop, None).is_err() {
                 return;
             }
             let bus_str = String::from_utf8_lossy(&bus_buf)
@@ -381,7 +384,15 @@ fn handle_client<D: UsbIpDevice>(
                 Ok(s) => s,
                 Err(_) => return,
             };
+            let prev_stream = active_import.lock().ok().and_then(|mut slot| {
+                let old = slot.take();
+                *slot = stream.try_clone().ok();
+                old
+            });
             let my_gen = active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(old) = prev_stream {
+                let _ = old.shutdown(Shutdown::Both);
+            }
             if my_gen > 1 {
                 // Purge any stale PendingHidIn URBs or ISO endpoints left by a superseded import session
                 device.detached();
@@ -390,10 +401,13 @@ fn handle_client<D: UsbIpDevice>(
             on_log(format!("USB/IP: virtual DualSense attached (bus {})", info.bus_id));
             on_attach(true);
 
-            urb_loop(&mut stream, &device, &conn, &stop, &active_gen, my_gen);
+            urb_loop(stream, &device, &conn, &stop, &active_gen, my_gen);
 
             // Only tear down shared virtual device if no newer import session superseded us
             if active_gen.load(Ordering::SeqCst) == my_gen {
+                if let Ok(mut slot) = active_import.lock() {
+                    *slot = None;
+                }
                 device.detached();
                 on_attach(false);
                 on_log("USB/IP: virtual DualSense detached".into());
@@ -406,16 +420,19 @@ fn handle_client<D: UsbIpDevice>(
 }
 
 fn urb_loop<D: UsbIpDevice>(
-    stream: &mut TcpStream,
+    stream: TcpStream,
     device: &Arc<D>,
     conn: &Arc<UsbIpConnection>,
     stop: &Arc<AtomicBool>,
     active_gen: &Arc<AtomicU64>,
     my_gen: u64,
 ) {
+    let mut reader = BufReader::with_capacity(16_384, stream);
     let mut hdr = [0u8; 48];
-    while !stop.load(Ordering::Relaxed) && active_gen.load(Ordering::Relaxed) == my_gen {
-        if read_exact_stoppable(stream, &mut hdr, stop).is_err() {
+    let mut iso_raw_buf: Vec<u8> = Vec::with_capacity(1024);
+    let gen_guard = Some((&**active_gen, my_gen));
+    while !stop.load(Ordering::Relaxed) && active_gen.load(Ordering::Acquire) == my_gen {
+        if read_exact_stoppable(&mut reader, &mut hdr, stop, gen_guard).is_err() {
             break;
         }
         let cmd = be_u32(&hdr, 0);
@@ -439,7 +456,7 @@ fn urb_loop<D: UsbIpDevice>(
                         break;
                     }
                     let mut v = vec![0u8; buffer_length];
-                    if read_exact_stoppable(stream, &mut v, stop).is_err() {
+                    if read_exact_stoppable(&mut reader, &mut v, stop, gen_guard).is_err() {
                         break;
                     }
                     v
@@ -452,21 +469,28 @@ fn urb_loop<D: UsbIpDevice>(
                         break;
                     }
                     let count = number_of_packets as usize;
-                    let mut raw = vec![0u8; count * 16];
-                    if read_exact_stoppable(stream, &mut raw, stop).is_err() {
+                    let raw_len = count * 16;
+                    if iso_raw_buf.len() < raw_len {
+                        iso_raw_buf.resize(raw_len, 0);
+                    }
+                    if read_exact_stoppable(&mut reader, &mut iso_raw_buf[..raw_len], stop, gen_guard).is_err() {
                         break;
                     }
                     let mut pkts = Vec::with_capacity(count);
                     for i in 0..count {
                         pkts.push(IsoPacketDesc {
-                            offset: be_u32(&raw, i * 16) as usize,
-                            length: be_u32(&raw, i * 16 + 4) as usize,
+                            offset: be_u32(&iso_raw_buf, i * 16) as usize,
+                            length: be_u32(&iso_raw_buf, i * 16 + 4) as usize,
                         });
                     }
                     pkts
                 } else {
                     Vec::new()
                 };
+
+                if active_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
 
                 let urb = Urb {
                     seq_num: seq,
@@ -486,6 +510,9 @@ fn urb_loop<D: UsbIpDevice>(
             }
             USBIP_CMD_UNLINK => {
                 let victim_seq = be_u32(&hdr, 20);
+                if active_gen.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
                 let status = if device.unlink(victim_seq) {
                     STATUS_UNLINKED
                 } else {
@@ -498,12 +525,22 @@ fn urb_loop<D: UsbIpDevice>(
     }
 }
 
-fn read_exact_stoppable(stream: &mut TcpStream, mut buf: &mut [u8], stop: &AtomicBool) -> io::Result<()> {
+fn read_exact_stoppable<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    stop: &AtomicBool,
+    gen_guard: Option<(&AtomicU64, u64)>,
+) -> io::Result<()> {
     while !buf.is_empty() {
         if stop.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
-        match stream.read(buf) {
+        if let Some((ag, my_gen)) = gen_guard {
+            if ag.load(Ordering::Acquire) != my_gen {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "superseded"));
+            }
+        }
+        match reader.read(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => {
                 let tmp = buf;

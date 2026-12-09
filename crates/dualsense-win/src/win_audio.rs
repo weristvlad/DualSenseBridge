@@ -230,6 +230,24 @@ mod imp {
         ),
         pid: 256,
     };
+    const PKEY_DEVICE_CONTAINER_PNP_ID: PropertyKey = PropertyKey {
+        fmtid: Guid::new(
+            0xB3F8_FA53,
+            0x0004,
+            0x438E,
+            [0x90, 0x03, 0x51, 0xA4, 0x6E, 0x13, 0x9B, 0xFC],
+        ),
+        pid: 2,
+    };
+    const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+        fmtid: Guid::new(
+            0x026E_516E,
+            0xB814,
+            0x414B,
+            [0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22],
+        ),
+        pid: 2,
+    };
     const PKEY_AUDIOENDPOINT_PHYSICAL_SPEAKERS: PropertyKey = PropertyKey {
         fmtid: Guid::new(
             0x1DA5_D803,
@@ -262,6 +280,7 @@ mod imp {
     const CLSCTX_ALL: u32 = 23;
     const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
     const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+    const ERROR_FILE_NOT_FOUND_HR: i32 = 0x8007_0002u32 as i32;
     const ERENDER: i32 = 0;
     const DEVICE_STATE_ACTIVE: u32 = 0x0000_0001;
     const STGM_READ: u32 = 0;
@@ -310,10 +329,51 @@ mod imp {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
         fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
         fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
         fn CloseHandle(hObject: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            ProcessHandle: *mut c_void,
+            DesiredAccess: u32,
+            TokenHandle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            TokenHandle: *mut c_void,
+            TokenInformationClass: u32,
+            TokenInformation: *mut c_void,
+            TokenInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
+    }
+
+    fn is_process_elevated() -> bool {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION: u32 = 20;
+        let mut token: *mut c_void = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 }
+            || token.is_null()
+        {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION,
+                &mut elevated as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            ) != 0
+        };
+        unsafe { CloseHandle(token) };
+        ok && elevated != 0
     }
 
     fn wide_nul(s: &str) -> Vec<u16> {
@@ -489,9 +549,13 @@ mod imp {
             let store = ComPtr(store_raw);
             let name = read_prop_string(store.0, &PKEY_DEVICE_FRIENDLY_NAME);
             let desc = read_prop_string(store.0, &PKEY_DEVICE_DESC);
+            let iface_name = read_prop_string(store.0, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
             let inst = read_prop_string(store.0, &PKEY_DEVICE_INSTANCE_ID);
+            let pnp_id = read_prop_string(store.0, &PKEY_DEVICE_CONTAINER_PNP_ID);
 
-            if is_dualsense_audio_endpoint(&name, &desc, &inst) {
+            let combined_desc = format!("{desc} {iface_name}");
+            let combined_inst = format!("{inst} {pnp_id}");
+            if is_dualsense_audio_endpoint(&name, &combined_desc, &combined_inst) {
                 found.push((dev, id_w, name));
             }
         }
@@ -641,6 +705,7 @@ mod imp {
 
         let fmt_pcm = quad_pcm16_48khz();
         let fmt_flt = quad_float32_48khz();
+        let already_elevated = is_process_elevated();
         let mut needs_elevation = false;
         let mut configured = 0usize;
         let mut sessions_fixed = 0usize;
@@ -649,36 +714,43 @@ mod imp {
 
         for (dev, id_w, friendly_name) in endpoints {
             unsafe {
-                // 1. Quadraphonic 4-ch 48 kHz 16-bit format
-                let mut hr = set_fmt(pc.0, id_w.as_ptr(), &fmt_pcm, &fmt_flt);
-                if hr < 0 && hr != E_ACCESSDENIED {
-                    hr = set_fmt(pc.0, id_w.as_ptr(), &fmt_pcm, &fmt_pcm);
-                }
-                if hr == E_ACCESSDENIED {
-                    needs_elevation = true;
-                } else if hr < 0 {
-                    last_err_hr = hr;
+                let mut ep_needs_elev = false;
+                let mut ep_err_hr = 0i32;
+
+                // 1. Disable Audio Enhancements / Spatial APO layers FIRST so APOs do not block 4-ch format
+                let pv_one = make_ui4(1);
+                let hr_fx = set_prop(
+                    pc.0,
+                    id_w.as_ptr(),
+                    1,
+                    &PKEY_AUDIOENDPOINT_DISABLE_SYSFX,
+                    &pv_one,
+                );
+                let fx_denied_unprivileged = hr_fx == E_ACCESSDENIED && !already_elevated;
+                if hr_fx < 0
+                    && hr_fx != E_ACCESSDENIED
+                    && hr_fx != ERROR_FILE_NOT_FOUND_HR
+                    && last_err_hr == 0
+                {
+                    last_err_hr = hr_fx;
                 }
 
                 // 2. Physical & Full-Range Speakers = Quad (0x33)
                 let pv_quad = make_ui4(KSAUDIO_SPEAKER_QUAD);
-                let hr_phys = set_prop(
+                let mut hr_phys = set_prop(
                     pc.0,
                     id_w.as_ptr(),
                     0,
                     &PKEY_AUDIOENDPOINT_PHYSICAL_SPEAKERS,
                     &pv_quad,
                 );
-                let hr_full = set_prop(
+                let mut hr_full = set_prop(
                     pc.0,
                     id_w.as_ptr(),
                     0,
                     &PKEY_AUDIOENDPOINT_FULL_RANGE_SPEAKERS,
                     &pv_quad,
                 );
-                if hr_phys == E_ACCESSDENIED || hr_full == E_ACCESSDENIED {
-                    needs_elevation = true;
-                }
 
                 // Fallback via IPropertyStore(STGM_READWRITE) if IPolicyConfig needed extra permission
                 if hr_phys < 0 || hr_full < 0 {
@@ -698,27 +770,42 @@ mod imp {
                         ) -> i32 = com_fn(st.0, 6);
                         let commit: unsafe extern "system" fn(*mut c_void) -> i32 =
                             com_fn(st.0, 7);
-                        let _ = set_val(st.0, &PKEY_AUDIOENDPOINT_PHYSICAL_SPEAKERS, &pv_quad);
-                        let _ = set_val(st.0, &PKEY_AUDIOENDPOINT_FULL_RANGE_SPEAKERS, &pv_quad);
-                        let _ = commit(st.0);
+                        let s1 = set_val(st.0, &PKEY_AUDIOENDPOINT_PHYSICAL_SPEAKERS, &pv_quad);
+                        let s2 = set_val(st.0, &PKEY_AUDIOENDPOINT_FULL_RANGE_SPEAKERS, &pv_quad);
+                        let cm = commit(st.0);
+                        if s1 >= 0 && cm >= 0 {
+                            hr_phys = s1;
+                        } else if s1 == E_ACCESSDENIED || cm == E_ACCESSDENIED {
+                            hr_phys = E_ACCESSDENIED;
+                        }
+                        if s2 >= 0 && cm >= 0 {
+                            hr_full = s2;
+                        } else if s2 == E_ACCESSDENIED || cm == E_ACCESSDENIED {
+                            hr_full = E_ACCESSDENIED;
+                        }
                     } else if hr_open == E_ACCESSDENIED {
-                        needs_elevation = true;
+                        if hr_phys < 0 {
+                            hr_phys = E_ACCESSDENIED;
+                        }
+                        if hr_full < 0 {
+                            hr_full = E_ACCESSDENIED;
+                        }
                     }
                 }
+                if (hr_phys == E_ACCESSDENIED || hr_full == E_ACCESSDENIED) && !already_elevated {
+                    ep_needs_elev = true;
+                }
 
-                // 3. Disable all Audio Enhancements / Spatial APO layers (bFxStore = 1)
-                let pv_one = make_ui4(1);
-                let hr_fx = set_prop(
-                    pc.0,
-                    id_w.as_ptr(),
-                    1,
-                    &PKEY_AUDIOENDPOINT_DISABLE_SYSFX,
-                    &pv_one,
-                );
-                if hr_fx == E_ACCESSDENIED {
-                    needs_elevation = true;
-                } else if hr_fx < 0 && last_err_hr == 0 {
-                    last_err_hr = hr_fx;
+                // 3. Quadraphonic 4-ch 48 kHz 16-bit format
+                let mut hr_fmt = set_fmt(pc.0, id_w.as_ptr(), &fmt_pcm, &fmt_flt);
+                if hr_fmt < 0 && hr_fmt != E_ACCESSDENIED {
+                    hr_fmt = set_fmt(pc.0, id_w.as_ptr(), &fmt_pcm, &fmt_pcm);
+                }
+                if hr_fmt == E_ACCESSDENIED && !already_elevated {
+                    ep_needs_elev = true;
+                } else if hr_fmt < 0 {
+                    ep_err_hr = hr_fmt;
+                    last_err_hr = hr_fmt;
                 }
 
                 // 4. Master Endpoint Volume = 100% + Unmute
@@ -757,10 +844,13 @@ mod imp {
                 // 5. All per-app Volume Mixer sliders on DualSense = 100% + Unmuted
                 sessions_fixed += fix_endpoint_sessions_to_100(dev.0);
 
-                if !needs_elevation && hr >= 0 && hr_fx >= 0 {
-                    configured += 1;
+                if ep_needs_elev || fx_denied_unprivileged {
+                    needs_elevation = true;
                 }
-                names.push(friendly_name);
+                if !ep_needs_elev && ep_err_hr >= 0 {
+                    configured += 1;
+                    names.push(friendly_name);
+                }
             }
         }
 
@@ -773,7 +863,7 @@ mod imp {
             });
         }
 
-        if configured == 0 && last_err_hr < 0 {
+        if configured == 0 {
             return Err(format!(
                 "Failed configuring DualSense audio format (HRESULT 0x{:08X}).",
                 last_err_hr as u32
@@ -786,7 +876,7 @@ mod imp {
             sessions_fixed
         );
         Ok(AudioConfigResult {
-            endpoints_configured: configured.max(names.len()),
+            endpoints_configured: configured,
             sessions_fixed,
             needs_elevation: false,
             summary,
@@ -922,7 +1012,12 @@ mod tests {
         assert!(is_dualsense_audio_endpoint(
             "Headphones",
             "USB Audio",
-            r"USB\VID_054C&PID_0DF2&MI_00\1-1"
+            r"SWD\MMDEVAPI\{0.0.0.00000000}.{1234} USB\VID_054C&PID_0CE6&MI_00\1-1"
+        ));
+        assert!(is_dualsense_audio_endpoint(
+            "Headphones",
+            "USB Audio",
+            r"SWD\MMDEVAPI\{0.0.0.00000000}.{1234} USB\VID_054C&PID_0DF2&MI_00\1-1"
         ));
         assert!(!is_dualsense_audio_endpoint(
             "Speakers (Realtek High Definition Audio)",

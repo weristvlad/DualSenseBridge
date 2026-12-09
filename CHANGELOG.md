@@ -2,6 +2,28 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.4] - 2026-12-09
+
+### Fixed
+- **Audio / HD Haptics / Real-Time BT Streamer**:
+  - Eliminated 100% CPU `TIME_CRITICAL` busy-spin & lock contention while an open 4-ch game stream is silent (`trim_haptics_to(0)` + `wait_for_audio_activity`).
+  - Fixed permanent `VirtualPadHolder::drop` join-under-lock deadlock on shutdown and Standard <-> DualSense Edge controller swap (`stop()`, `ensure_virtual_pad()`, and lock-free `vds.speaker_volume_and_mute()` in `0x36` piggybacking).
+  - Fixed PLL post-pop vs pre-pop setpoint mismatch (eliminating +21.3 ms unintended haptics buffering, self-inflicted drops, and ~20 ms speaker/haptics desync), stale `h.primed` ~170 ms wake lock-in, and producer/consumer preemption race in `push_usb_4ch_pcm_ex`.
+  - Moved software speaker fade-out earlier (`380 ms` vs `450 ms` hardware mute) for click-free muting, fixed `test_play_sound` volume-restore race, flushed Butterworth IIR subnormal floats, removed redundant `speaker_out` double-lock, and skipped audio DSP when BT is disconnected.
+- **USB/IP, HID, Triggers & Lightbar**:
+  - Fixed superseded `OP_REQ_IMPORT` sessions leaking ghost URBs (explicitly shuts down old `TcpStream` and fences `read_exact_stoppable` + `device.submit`).
+  - Fixed BT connect init race (completes HidHide cloaking and BT init sequence before publishing `g.active`), dark default `GameNative` connect Lightbar (illuminates PlayStation Blue immediately at configured brightness), live `BatteryGradient` tier updates, and Simple-BT `0x01` retry losing Feature `0x05` IMU calibration.
+  - Fixed `IsoScheduler` Windows millisecond sleep overshoot, cancelled-URB heap spinning, and stale `next_due_us` on `SET_INTERFACE(alt=0)`; cleared `ResetLights` (`0x08`) conflict in Lightbar overrides; preserved classic rumble in `0x36` piggybacking when Ch 3/4 haptics are silent; fixed DualSense Edge 64B tail clearing; and offloaded `Test Lightbar` / trigger test reports off the UI thread while preserving `headphones_plugged` & `MicMute`.
+- **Core Audio, UI, Updater & Installer**:
+  - Fixed `is_start_with_windows_enabled()` always returning `false` when `--minimized` was present (`"path" --minimized`).
+  - Fixed Core Audio container PnP VID/PID matching (`PKEY_DEVICE_CONTAINER_PNP_ID`), applied `Disable_SysFx -> PhysicalSpeakers/FullRange -> SetDeviceFormat` ordering, fixed UAC false loop & HRESULT aggregation in `win_audio.rs` and `configure-dualsense-audio.ps1` (also fixed C# `LPCGUID` / `BOOL` / `PROPVARIANT` ABI), and enabled `--configure-audio` UAC prompt in CLI mode.
+  - Fixed `wnd_proc` re-entrant `&mut UiState` aliasing UB, cleared `GWLP_USERDATA` in `WM_DESTROY`, guarded `WM_DPICHANGED < 72`, detached invisible owners from tray `MessageBoxW` dialogs, handled `.spawn().is_err()` cleanly, fixed drive-root `--install-dir` quoting in `updater.rs`, and fixed canonical temp path self-delete & `Uninstall.ps1` `'`/`%` escaping in `dualsense-installer`.
+
+### Optimized (Latency & Jitter)
+- **-26.6 ms continuous HD haptics latency** (calibrated post-pop PLL + `prime_target` `96 -> 80` / `64 -> 52`) and **-18.7 ms avg wake-from-idle latency** (`0` stale silence trim + direct condvar prime wait).
+- **-10.7 to -21.3 ms speaker Opus onset** (`double_mode` 2-frame startup `0x36` emit) and zero `urb_loop` Opus stalls via decoupled `push_usb_4ch_pcm_fast` + `drain_speaker_encoder`.
+- Buffered 16 KB USB/IP TCP reader, zero-copy contiguous ISO Audio OUT fast path, inline `[u8; 64]` `last_usb_output`, `HighResWaitTimer` Weak-BT TX spacing, and lock reduction in `bt_audio_streamer_loop`.
+
 ## [0.2.3] - 2026-12-08
 
 ### Added

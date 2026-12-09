@@ -403,6 +403,17 @@ pub struct RealtimeAudioGuard {
     timer_period_set: bool,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn extract_run_exe_path(raw_val: &str) -> String {
+    let trimmed = raw_val.trim();
+    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    exe_part.trim_start_matches(r"\\?\").to_ascii_lowercase()
+}
+
 #[cfg(target_os = "windows")]
 mod win_rt {
     use super::*;
@@ -758,7 +769,7 @@ mod win_rt {
         let units = ((cb as usize) / 2).min(buf.len());
         let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
         let raw_val = String::from_utf16_lossy(&buf[..end]);
-        let val_path = raw_val.trim().trim_matches('"').to_ascii_lowercase();
+        let val_path = super::extract_run_exe_path(&raw_val);
         !val_path.is_empty() && val_path == expected
     }
 
@@ -1052,5 +1063,25 @@ mod tests {
         assert!(ps1.contains("nefarius/HidHide"));
         assert!(ps1.contains("/exenoui /qn /norestart"));
         assert!(ps1.contains("exit 3010"));
+    }
+
+    #[test]
+    fn test_extract_run_exe_path_handles_args_quotes_and_unc_prefix() {
+        assert_eq!(
+            extract_run_exe_path(
+                r#""C:\Program Files\DualSenseBridge\DualSenseBridge.exe" --minimized"#
+            ),
+            r"c:\program files\dualsensebridge\dualsensebridge.exe"
+        );
+        assert_eq!(
+            extract_run_exe_path(
+                r#""\\?\C:\Program Files\DualSenseBridge\DualSenseBridge.exe" --minimized"#
+            ),
+            r"c:\program files\dualsensebridge\dualsensebridge.exe"
+        );
+        assert_eq!(
+            extract_run_exe_path(r"C:\Tools\DualSenseBridge.exe --minimized"),
+            r"c:\tools\dualsensebridge.exe"
+        );
     }
 }

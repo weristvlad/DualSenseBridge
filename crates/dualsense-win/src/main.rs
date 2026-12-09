@@ -284,27 +284,40 @@ fn main() {
     }
 
     if is_configure_audio {
-        let code = match win_audio::configure_dualsense_audio_all() {
-            Ok(res) if !res.needs_elevation => {
-                println!("{}", res.summary);
-                if let Some(ref path) = configure_audio_out {
-                    let _ = std::fs::write(path, &res.summary);
+        let code = if configure_audio_out.is_none() {
+            match win_audio::configure_dualsense_audio_with_uac(0) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    0
                 }
-                0
+                Err(e) => {
+                    eprintln!("[FAIL] {e}");
+                    1
+                }
             }
-            Ok(res) => {
-                eprintln!("{}", res.summary);
-                if let Some(ref path) = configure_audio_out {
-                    let _ = std::fs::write(path, &res.summary);
+        } else {
+            match win_audio::configure_dualsense_audio_all() {
+                Ok(res) if !res.needs_elevation => {
+                    println!("{}", res.summary);
+                    if let Some(ref path) = configure_audio_out {
+                        let _ = std::fs::write(path, &res.summary);
+                    }
+                    0
                 }
-                1
-            }
-            Err(e) => {
-                eprintln!("[FAIL] {e}");
-                if let Some(ref path) = configure_audio_out {
-                    let _ = std::fs::write(path, &e);
+                Ok(res) => {
+                    eprintln!("{}", res.summary);
+                    if let Some(ref path) = configure_audio_out {
+                        let _ = std::fs::write(path, &res.summary);
+                    }
+                    1
                 }
-                1
+                Err(e) => {
+                    eprintln!("[FAIL] {e}");
+                    if let Some(ref path) = configure_audio_out {
+                        let _ = std::fs::write(path, &e);
+                    }
+                    1
+                }
             }
         };
         std::process::exit(code);

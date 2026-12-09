@@ -2,7 +2,7 @@
 //! plus PS5-Native State Piggybacking (`0x90 0x3F` embedded in `0x36` while streaming!).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,9 +66,12 @@ pub type OpusEncodeCallback = Box<dyn FnMut(&[f32; 960]) -> Option<[u8; 200]> + 
 pub struct BridgeAudioPipeline {
     haptics_in: Mutex<HapticsRing>,
     haptic_ready: Condvar,
+    speaker_pcm_in: Mutex<VecDeque<f32>>,
     speaker_enc: Mutex<SpeakerEncState>,
     speaker_out: Mutex<SpeakerOutQueue>,
     mic_out: Mutex<VecDeque<i16>>,
+    has_opus_flag: AtomicBool,
+    speaker_activity_flag: AtomicBool,
     drop_counter: AtomicU64,
 }
 
@@ -134,6 +137,7 @@ struct SpeakerEncState {
     encoder: Option<OpusEncodeCallback>,
     fade_gain: f32,
     last_audible: Option<Instant>,
+    was_encoding: bool,
 }
 
 struct SpeakerOutQueue {
@@ -168,6 +172,7 @@ impl BridgeAudioPipeline {
                 peak_meter: 0.0,
             }),
             haptic_ready: Condvar::new(),
+            speaker_pcm_in: Mutex::new(VecDeque::with_capacity(6144)),
             speaker_enc: Mutex::new(SpeakerEncState {
                 accum: [0.0; 1024],
                 accum_pos: 0,
@@ -177,6 +182,7 @@ impl BridgeAudioPipeline {
                 encoder: opus_encoder,
                 fade_gain: 0.0,
                 last_audible: None,
+                was_encoding: false,
             }),
             speaker_out: Mutex::new(SpeakerOutQueue {
                 has_encoder,
@@ -185,6 +191,8 @@ impl BridgeAudioPipeline {
                 last_audible: None,
             }),
             mic_out: Mutex::new(VecDeque::with_capacity(9600)),
+            has_opus_flag: AtomicBool::new(has_encoder),
+            speaker_activity_flag: AtomicBool::new(false),
             drop_counter: AtomicU64::new(0),
         }
     }
@@ -242,9 +250,49 @@ impl BridgeAudioPipeline {
                 h.samples_3khz.pop_front();
                 h.samples_3khz.pop_front();
             }
-            if h.samples_3khz.is_empty() {
+            if max_stereo == 0 || h.samples_3khz.is_empty() {
                 h.primed = false;
             }
+        }
+    }
+
+    /// Blocks on `haptic_ready` with 0% CPU while an open USB stream is silent until either real haptic energy
+    /// arrives or speaker audio becomes active (`spk_allowed`).
+    pub fn wait_for_audio_activity(&self, spk_allowed: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.haptics_in.lock() else {
+            return false;
+        };
+        loop {
+            let hap_active = guard
+                .last_audible
+                .map(|t| t.elapsed() < Duration::from_millis(250))
+                .unwrap_or(false);
+            let spk_active = spk_allowed && self.speaker_activity_flag.load(Ordering::Acquire);
+            if hap_active || spk_active {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            guard = match self.haptic_ready.wait_timeout(guard, rem) {
+                Ok((g, res)) => {
+                    if res.timed_out() {
+                        let hap_after = g
+                            .last_audible
+                            .map(|t| t.elapsed() < Duration::from_millis(250))
+                            .unwrap_or(false);
+                        let spk_after =
+                            spk_allowed && self.speaker_activity_flag.load(Ordering::Acquire);
+                        return hap_after || spk_after;
+                    }
+                    g
+                }
+                Err(_) => return false,
+            };
         }
     }
 
@@ -266,13 +314,35 @@ impl BridgeAudioPipeline {
         self.push_usb_4ch_pcm_ex(bytes, speaker_enabled, true);
     }
 
-    /// Ingests 4-channel 48 kHz PCM with explicit `mute_amp_when_silent` control for speaker gating.
+    /// Ingests 4-channel 48 kHz PCM synchronously (runs haptics LPF + speaker Sinc/Opus).
+    /// Used by CLI/tests and `test_play_sound`.
     pub fn push_usb_4ch_pcm_ex(&self, bytes: &[u8], speaker_enabled: bool, mute_amp_when_silent: bool) {
+        let should_notify = self.push_usb_4ch_pcm_inner(bytes, speaker_enabled, false);
+        let encoded_any = if speaker_enabled {
+            self.drain_speaker_encoder(mute_amp_when_silent)
+        } else {
+            false
+        };
+        if should_notify || encoded_any {
+            self.haptic_ready.notify_one();
+        }
+    }
+
+    /// Ultra-fast 4-channel 48 kHz PCM ingestion for the USB/IP TCP reader thread (`urb_loop`):
+    /// runs Ch 3/4 Butterworth haptics decimation and buffers raw Ch 1/2 speaker PCM without
+    /// blocking `urb_loop` on Sinc resampling or CELT Opus encoding.
+    pub fn push_usb_4ch_pcm_fast(&self, bytes: &[u8], speaker_enabled: bool) {
+        let _ = self.push_usb_4ch_pcm_inner(bytes, speaker_enabled, true);
+    }
+
+    fn push_usb_4ch_pcm_inner(&self, bytes: &[u8], speaker_enabled: bool, notify_now: bool) -> bool {
         let frames = bytes.len() / 8;
         if frames == 0 {
-            return;
+            return false;
         }
         let now = Instant::now();
+        let mut notify_hap = false;
+        let mut spk_audible = false;
 
         // 1. Haptics path (Channels 3 & 4 -> 3 kHz Voice Coil Actuators via 4th-order Butterworth IIR LPF)
         if let Ok(mut h_guard) = self.haptics_in.lock() {
@@ -338,6 +408,23 @@ impl BridgeAudioPipeline {
                     h.decim_phase = 0;
                 }
             }
+            if !audible {
+                // Flush decaying DF2T states below 1e-20 to 0.0 to prevent x86 IEEE-754 subnormal stalls
+                for z in [
+                    &mut h.s1_z1_l,
+                    &mut h.s1_z2_l,
+                    &mut h.s1_z1_r,
+                    &mut h.s1_z2_r,
+                    &mut h.s2_z1_l,
+                    &mut h.s2_z2_l,
+                    &mut h.s2_z1_r,
+                    &mut h.s2_z2_r,
+                ] {
+                    if z.abs() < 1e-20 {
+                        *z = 0.0;
+                    }
+                }
+            }
             h.last_push = Some(now);
             if audible {
                 h.last_audible = Some(now);
@@ -353,129 +440,205 @@ impl BridgeAudioPipeline {
             if dropped_h {
                 self.drop_counter.fetch_add(1, Ordering::Relaxed);
             }
-            if h.samples_3khz.len() >= 64 {
-                self.haptic_ready.notify_one();
-            }
+            notify_hap = audible || h.samples_3khz.len() >= 64;
         }
 
-        // 2. Speaker / 3.5mm Headphone path (Channels 1 & 2 -> 16-tap Sinc 512->480 -> 200B CELT Opus)
-        if speaker_enabled {
-            let mut produced_pkts: [Option<[u8; 200]>; 4] = [None; 4];
-            let mut produced_cnt = 0usize;
-            let mut cleared = false;
-            let mut saw_audible = false;
-
-            if let Ok(mut s) = self.speaker_enc.lock() {
-                if s.encoder.is_none() {
-                    return;
-                }
+        // 2. Buffer raw Ch 1 & 2 speaker PCM cleanly (<2 us) so Opus encoding runs on BT streamer thread
+        if speaker_enabled && self.has_opus_flag.load(Ordering::Relaxed) {
+            if let Ok(mut q) = self.speaker_pcm_in.lock() {
                 for i in 0..frames {
                     let o = i * 8;
                     let sl = i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0;
                     let sr = i16::from_le_bytes([bytes[o + 2], bytes[o + 3]]) as f32 / 32768.0;
-                    let al = sl.abs();
-                    let ar = sr.abs();
-                    s.block_peak = s.block_peak.max(al).max(ar);
-                    if al > 1.0 / 512.0 || ar > 1.0 / 512.0 {
-                        s.block_above_cnt += 1;
+                    if sl.abs() > 1.0 / 512.0 || sr.abs() > 1.0 / 512.0 {
+                        spk_audible = true;
                     }
-                    let pos = s.accum_pos;
-                    s.accum[pos] = sl;
-                    s.accum[pos + 1] = sr;
-                    s.accum_pos += 2;
-                    if s.accum_pos == 1024 {
-                        s.accum_pos = 0;
-                        let block_audible = s.block_above_cnt >= 4 || s.block_peak > 1.0 / 256.0;
-                        s.block_above_cnt = 0;
-                        s.block_peak = 0.0;
-                        if block_audible {
-                            s.last_audible = Some(now);
-                            saw_audible = true;
-                        }
-                        let elapsed = s.last_audible.map(|t| now.duration_since(t));
-                        let keep_encoding = !mute_amp_when_silent
-                            || elapsed
-                                .map(|d| d < Duration::from_millis(650))
-                                .unwrap_or(false);
-                        if !keep_encoding {
-                            s.resampler.reset();
-                            s.fade_gain = 0.0;
-                            cleared = true;
-                            produced_cnt = 0;
-                            continue;
-                        }
-                        cleared = false;
-                        let mut out_480 = [0.0f32; 960];
-                        let accum_copy = s.accum;
-                        s.resampler.process(&accum_copy, &mut out_480);
-
-                        // Ramp smoothly over ~4 ms (192 frames) so amp unmute / mute edges never click!
-                        let target_gain = if !mute_amp_when_silent
-                            || elapsed
-                                .map(|d| d < Duration::from_millis(450))
-                                .unwrap_or(false)
-                        {
-                            1.0f32
-                        } else {
-                            0.0f32
-                        };
-                        let start_gain = s.fade_gain;
-                        if (target_gain - start_gain).abs() > 1e-4 {
-                            let ramp_frames = 192usize;
-                            for idx in 0..480 {
-                                let frac = ((idx + 1) as f32 / ramp_frames as f32).min(1.0);
-                                let g = start_gain + (target_gain - start_gain) * frac;
-                                out_480[idx * 2] = (out_480[idx * 2] * g).clamp(-0.98, 0.98);
-                                out_480[idx * 2 + 1] =
-                                    (out_480[idx * 2 + 1] * g).clamp(-0.98, 0.98);
-                            }
-                        } else {
-                            for sample in out_480.iter_mut() {
-                                *sample = (*sample * target_gain).clamp(-0.98, 0.98);
-                            }
-                        }
-                        s.fade_gain = target_gain;
-
-                        if let Some(ref mut enc) = s.encoder {
-                            if let Some(pkt) = enc(&out_480) {
-                                if produced_cnt < produced_pkts.len() {
-                                    produced_pkts[produced_cnt] = Some(pkt);
-                                    produced_cnt += 1;
-                                }
-                            }
-                        }
-                    }
+                    q.push_back(sl);
+                    q.push_back(sr);
+                }
+                while q.len() > 6144 {
+                    q.pop_front();
+                    q.pop_front();
                 }
             }
-
-            if (saw_audible || cleared || produced_cnt > 0) && self.speaker_out.lock().is_ok() {
-                if let Ok(mut out) = self.speaker_out.lock() {
-                    if saw_audible {
-                        out.last_audible = Some(now);
-                    }
-                    if cleared {
-                        out.encoded_frames.clear();
-                        out.primed = false;
-                    }
-                    let mut dropped_s = false;
-                    for slot in produced_pkts.iter().take(produced_cnt) {
-                        if let Some(pkt) = *slot {
-                            out.encoded_frames.push_back(pkt);
-                            while out.encoded_frames.len() > 6 {
-                                out.encoded_frames.pop_front();
-                                dropped_s = true;
-                            }
-                        }
-                    }
-                    if dropped_s {
-                        self.drop_counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+            if spk_audible {
+                self.speaker_activity_flag.store(true, Ordering::Release);
             }
         }
+
+        let should_notify = notify_hap || spk_audible;
+        if notify_now && should_notify {
+            self.haptic_ready.notify_one();
+        }
+        should_notify
+    }
+
+    /// Encodes all pending Ch 1 & 2 speaker PCM from `speaker_pcm_in` through Sinc512->480 + CELT Opus.
+    /// Called on `ds-win-bt-audio` right after waking so `urb_loop` never stalls on Opus DSP.
+    pub fn drain_speaker_encoder(&self, mute_amp_when_silent: bool) -> bool {
+        if !self.has_opus_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut raw_samples = [0.0f32; 6144];
+        let count = if let Ok(mut q) = self.speaker_pcm_in.lock() {
+            let n = q.len().min(raw_samples.len());
+            for dst in raw_samples.iter_mut().take(n) {
+                *dst = q.pop_front().unwrap_or(0.0);
+            }
+            n
+        } else {
+            0
+        };
+        if count == 0 {
+            return false;
+        }
+
+        let now = Instant::now();
+        let mut produced_pkts: [Option<[u8; 200]>; 8] = [None; 8];
+        let mut produced_cnt = 0usize;
+        let mut cleared = false;
+        let mut saw_audible = false;
+        let mut active_window_elapsed = false;
+
+        if let Ok(mut s) = self.speaker_enc.lock() {
+            if s.encoder.is_none() {
+                return false;
+            }
+            for pair in raw_samples[..count].chunks_exact(2) {
+                let sl = pair[0];
+                let sr = pair[1];
+                let al = sl.abs();
+                let ar = sr.abs();
+                s.block_peak = s.block_peak.max(al).max(ar);
+                if al > 1.0 / 512.0 || ar > 1.0 / 512.0 {
+                    s.block_above_cnt += 1;
+                }
+                let pos = s.accum_pos;
+                s.accum[pos] = sl;
+                s.accum[pos + 1] = sr;
+                s.accum_pos += 2;
+                if s.accum_pos == 1024 {
+                    s.accum_pos = 0;
+                    let block_audible = s.block_above_cnt >= 4 || s.block_peak > 1.0 / 256.0;
+                    s.block_above_cnt = 0;
+                    s.block_peak = 0.0;
+                    if block_audible {
+                        s.last_audible = Some(now);
+                        saw_audible = true;
+                    }
+                    let elapsed = s.last_audible.map(|t| now.duration_since(t));
+                    active_window_elapsed = !block_audible
+                        && elapsed
+                            .map(|d| d >= Duration::from_millis(250))
+                            .unwrap_or(true);
+                    let keep_encoding = !mute_amp_when_silent
+                        || elapsed
+                            .map(|d| d < Duration::from_millis(650))
+                            .unwrap_or(false);
+                    if !keep_encoding {
+                        s.resampler.reset();
+                        s.fade_gain = 0.0;
+                        if s.was_encoding {
+                            cleared = true;
+                            s.was_encoding = false;
+                        }
+                        produced_cnt = 0;
+                        continue;
+                    }
+                    s.was_encoding = true;
+                    cleared = false;
+                    let mut out_480 = [0.0f32; 960];
+                    let accum_copy = s.accum;
+                    s.resampler.process(&accum_copy, &mut out_480);
+
+                    // Software fade-out begins at 380 ms (70 ms BEFORE hardware 0x31 mute at 450 ms)
+                    // so the 4 ms ramp & silence clear the BT jitter buffer with zero click!
+                    let target_gain = if !mute_amp_when_silent
+                        || elapsed
+                            .map(|d| d < Duration::from_millis(380))
+                            .unwrap_or(false)
+                    {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    let start_gain = s.fade_gain;
+                    if (target_gain - start_gain).abs() > 1e-4 {
+                        let ramp_frames = 192usize;
+                        for idx in 0..480 {
+                            let frac = ((idx + 1) as f32 / ramp_frames as f32).min(1.0);
+                            let g = start_gain + (target_gain - start_gain) * frac;
+                            out_480[idx * 2] = (out_480[idx * 2] * g).clamp(-0.98, 0.98);
+                            out_480[idx * 2 + 1] =
+                                (out_480[idx * 2 + 1] * g).clamp(-0.98, 0.98);
+                        }
+                    } else {
+                        for sample in out_480.iter_mut() {
+                            *sample = (*sample * target_gain).clamp(-0.98, 0.98);
+                        }
+                    }
+                    s.fade_gain = target_gain;
+
+                    if let Some(ref mut enc) = s.encoder {
+                        if let Some(pkt) = enc(&out_480) {
+                            if produced_cnt < produced_pkts.len() {
+                                produced_pkts[produced_cnt] = Some(pkt);
+                                produced_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if s.block_peak > 1.0 / 256.0 || s.block_above_cnt >= 4 {
+                active_window_elapsed = false;
+            }
+        }
+
+        let mut out_empty = true;
+        if saw_audible || cleared || produced_cnt > 0 {
+            if let Ok(mut out) = self.speaker_out.lock() {
+                if saw_audible {
+                    out.last_audible = Some(now);
+                }
+                if cleared {
+                    out.encoded_frames.clear();
+                    out.primed = false;
+                }
+                let mut dropped_s = false;
+                for slot in produced_pkts.iter().take(produced_cnt) {
+                    if let Some(pkt) = *slot {
+                        out.encoded_frames.push_back(pkt);
+                        while out.encoded_frames.len() > 6 {
+                            out.encoded_frames.pop_front();
+                            dropped_s = true;
+                        }
+                    }
+                }
+                out_empty = out.encoded_frames.is_empty();
+                if dropped_s {
+                    self.drop_counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else if active_window_elapsed {
+            if let Ok(out) = self.speaker_out.lock() {
+                out_empty = out.encoded_frames.is_empty();
+            }
+        }
+
+        if saw_audible {
+            self.speaker_activity_flag.store(true, Ordering::Release);
+        } else if cleared || (active_window_elapsed && out_empty) {
+            self.speaker_activity_flag.store(false, Ordering::Release);
+        }
+
+        saw_audible || produced_cnt > 0
     }
 
     pub fn clear_speaker(&self) {
+        self.speaker_activity_flag.store(false, Ordering::Release);
+        if let Ok(mut q) = self.speaker_pcm_in.lock() {
+            q.clear();
+        }
         if let Ok(mut enc) = self.speaker_enc.lock() {
             enc.accum.fill(0.0);
             enc.accum_pos = 0;
@@ -484,6 +647,7 @@ impl BridgeAudioPipeline {
             enc.resampler.reset();
             enc.fade_gain = 0.0;
             enc.last_audible = None;
+            enc.was_encoding = false;
         }
         if let Ok(mut out) = self.speaker_out.lock() {
             out.encoded_frames.clear();
@@ -876,6 +1040,7 @@ impl BtProtocolState {
             false,
             false,
             opts.bt_buffer_length,
+            true,
             hap_64,
             opus_200,
         )
@@ -892,6 +1057,7 @@ impl BtProtocolState {
         mic_muted_hw: bool,
         mute_headphones: bool,
         buf_len: u8,
+        real_haptics_signal: bool,
         hap_64: &[i8; 64],
         opus_200: Option<&[u8; 200]>,
     ) -> [u8; 398] {
@@ -900,7 +1066,7 @@ impl BtProtocolState {
             opts,
             battery_percent,
             true,
-            true,
+            real_haptics_signal,
             force_mute_speaker,
             headphones,
             mic_muted_hw,
@@ -1158,6 +1324,10 @@ pub fn patch_usb_output_0x02_ext(
         LightbarMode::GameNative => {}
         LightbarMode::StaticRgb(r, g, b) => {
             c[1] |= 0x04;
+            c[1] &= !0x08; // Clear ResetLights so override never gets wiped
+            if (c[38] & 0x02) != 0 && c[41] == 0x01 {
+                c[38] &= !0x02;
+            }
             c[44] = r;
             c[45] = g;
             c[46] = b;
@@ -1171,6 +1341,10 @@ pub fn patch_usb_output_0x02_ext(
                 (255, 30, 30)
             };
             c[1] |= 0x04;
+            c[1] &= !0x08;
+            if (c[38] & 0x02) != 0 && c[41] == 0x01 {
+                c[38] &= !0x02;
+            }
             c[44] = r;
             c[45] = g;
             c[46] = b;

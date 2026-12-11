@@ -8,9 +8,9 @@ pub mod protocol;
 pub mod virtual_device;
 
 pub use audio_pipe::{
-    bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01, patch_usb_output_0x02,
-    patch_usb_output_0x02_ext, shape_haptic_sample, BridgeAudioOptions, BridgeAudioPipeline,
-    BtProtocolState, LightbarMode, OpusEncodeCallback,
+    battery_gradient_rgb, bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01,
+    patch_usb_output_0x02, patch_usb_output_0x02_ext, shape_haptic_sample, BridgeAudioOptions,
+    BridgeAudioPipeline, BtProtocolState, IdleLightbarMode, LightbarMode, OpusEncodeCallback,
 };
 pub use descriptors::{
     configuration_descriptor, device_descriptor, hid_report_descriptor, string_descriptor,
@@ -571,5 +571,103 @@ mod tests {
         drop(new_s);
         drop(old_s);
         srv.stop();
+    }
+
+    #[test]
+    fn test_v025_idle_lightbar_fallback_in_game_native() {
+        let mut opts = BridgeAudioOptions::default();
+        opts.lightbar_mode = LightbarMode::GameNative;
+        opts.idle_lightbar_mode = IdleLightbarMode::StaticRgb(0, 110, 255);
+
+        // 1. release_leds (0x08) in GameNative substitutes idle color instead of going dark
+        let mut release_pkt = [0u8; 64];
+        release_pkt[0] = 0x02;
+        release_pkt[2] = 0x08;
+        let out_rel = patch_usb_output_0x02_ext(
+            &release_pkt,
+            &opts,
+            75,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(out_rel[2] & 0x08, 0);
+        assert_eq!(out_rel[2] & 0x04, 0x04);
+        assert_eq!((out_rel[45], out_rel[46], out_rel[47]), (0, 110, 255));
+
+        // 2. LightOut (0x02) + Player LED 0 keeps controller visibly lit with BatteryCharge
+        opts.idle_lightbar_mode = IdleLightbarMode::BatteryCharge;
+        let mut light_out_pkt = [0u8; 64];
+        light_out_pkt[0] = 0x02;
+        light_out_pkt[2] = 0x10; // Update player LEDs
+        light_out_pkt[39] = 0x02; // AllowLightbarSetup
+        light_out_pkt[42] = 0x02; // LightOut
+        let out_lo = patch_usb_output_0x02_ext(
+            &light_out_pkt,
+            &opts,
+            20,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(out_lo[39] & 0x02, 0);
+        assert_eq!((out_lo[45], out_lo[46], out_lo[47]), (255, 30, 30)); // Red (<25%)
+        assert_eq!(out_lo[44], 0x04); // Player 1 center LED
+
+        // 3. Desktop/Steam black RGB while !haptics_active substitutes idle color;
+        //    real in-game color & active-haptics black pass through untouched
+        let mut black_pkt = [0u8; 64];
+        black_pkt[0] = 0x02;
+        black_pkt[2] = 0x04;
+        let out_blk_idle = patch_usb_output_0x02_ext(
+            &black_pkt,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_blk_idle[45], out_blk_idle[46], out_blk_idle[47]), (20, 220, 120)); // Green (>=60%)
+
+        let out_blk_game = patch_usb_output_0x02_ext(
+            &black_pkt,
+            &opts,
+            85,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_blk_game[45], out_blk_game[46], out_blk_game[47]), (0, 0, 0));
+
+        let mut game_rgb = [0u8; 64];
+        game_rgb[0] = 0x02;
+        game_rgb[2] = 0x04;
+        game_rgb[45] = 255;
+        game_rgb[46] = 120;
+        game_rgb[47] = 10;
+        let out_rgb = patch_usb_output_0x02_ext(
+            &game_rgb,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_rgb[45], out_rgb[46], out_rgb[47]), (255, 120, 10));
     }
 }

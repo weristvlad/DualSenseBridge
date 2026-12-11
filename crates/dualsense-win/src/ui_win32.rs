@@ -43,7 +43,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
-    use dualsense_usbip::LightbarMode;
+    use dualsense_usbip::{IdleLightbarMode, LightbarMode};
 
     use crate::bridge::{BtHealthGrade, TestSoundKind, TriggerPreset};
     use crate::config::BridgeSettings;
@@ -250,6 +250,7 @@ mod imp {
     const ID_CMB_MAX_LAT: u16 = 221;
     const ID_BTN_RESET: u16 = 222;
     const ID_BTN_LOW_LAT: u16 = 223;
+    const ID_CMB_IDLE_LIGHTBAR: u16 = 224;
 
     // Test tab controls
     const ID_TEST_CMB_L2: u16 = 301;
@@ -725,6 +726,8 @@ mod imp {
         cmb_trig_cap: Hwnd,
         lbl_lightbar: Hwnd,
         cmb_lightbar: Hwnd,
+        lbl_idle_lightbar: Hwnd,
+        cmb_idle_lightbar: Hwnd,
         lbl_led_bright: Hwnd,
         cmb_led_bright: Hwnd,
 
@@ -920,6 +923,8 @@ mod imp {
                 cmb_trig_cap: null_mut(),
                 lbl_lightbar: null_mut(),
                 cmb_lightbar: null_mut(),
+                lbl_idle_lightbar: null_mut(),
+                cmb_idle_lightbar: null_mut(),
                 lbl_led_bright: null_mut(),
                 cmb_led_bright: null_mut(),
                 hdr_grp_audio: null_mut(),
@@ -1334,6 +1339,7 @@ mod imp {
         st.set_text(st.lbl_idle_off, tr.lbl_idle_off);
         st.set_text(st.lbl_trig_cap, tr.lbl_trigger_cap);
         st.set_text(st.lbl_lightbar, tr.lbl_lightbar);
+        st.set_text(st.lbl_idle_lightbar, tr.lbl_idle_lightbar);
         st.set_text(st.lbl_led_bright, tr.lbl_led_bright);
 
         st.set_text(st.hdr_grp_audio, tr.grp_audio_haptics);
@@ -1408,6 +1414,18 @@ mod imp {
             LightbarMode::StaticRgb(_, _, _) => 4,
         };
         set_combo_items(st.cmb_lightbar, &tr.lightbar_opts, lb_idx);
+        let idle_lb_idx = match s.idle_lightbar_mode {
+            IdleLightbarMode::StaticRgb(0, 110, 255) => 0,
+            IdleLightbarMode::BatteryCharge => 1,
+            IdleLightbarMode::StaticRgb(255, 165, 0) => 2,
+            IdleLightbarMode::StaticRgb(20, 220, 120) => 3,
+            IdleLightbarMode::StaticRgb(_, _, _) => 4,
+        };
+        set_combo_items(st.cmb_idle_lightbar, &tr.idle_lightbar_opts, idle_lb_idx);
+        st.set_enabled(
+            st.cmb_idle_lightbar,
+            s.lightbar_mode == LightbarMode::GameNative,
+        );
         set_combo_items(
             st.cmb_led_bright,
             &tr.led_bright_opts,
@@ -1613,8 +1631,10 @@ mod imp {
         st.cmb_trig_cap = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 397, 284, 160, ID_CMB_TRIG_CAP, FontKind::Small);
         st.lbl_lightbar = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_lightbar, SS_LEFT, 28, 424, 284, 16, 0, FontKind::Small);
         st.cmb_lightbar = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 440, 284, 160, ID_CMB_LIGHTBAR, FontKind::Small);
-        st.lbl_led_bright = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_led_bright, SS_LEFT, 28, 467, 284, 16, 0, FontKind::Small);
-        st.cmb_led_bright = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 483, 284, 120, ID_CMB_LED_BRIGHT, FontKind::Small);
+        st.lbl_idle_lightbar = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_idle_lightbar, SS_LEFT, 28, 467, 182, 16, 0, FontKind::Small);
+        st.cmb_idle_lightbar = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 28, 483, 182, 160, ID_CMB_IDLE_LIGHTBAR, FontKind::Small);
+        st.lbl_led_bright = create_ctrl(st, hwnd, h_inst, "STATIC", tr.lbl_led_bright, SS_LEFT, 218, 467, 94, 16, 0, FontKind::Small);
+        st.cmb_led_bright = create_ctrl(st, hwnd, h_inst, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 218, 483, 94, 120, ID_CMB_LED_BRIGHT, FontKind::Small);
 
         // Card R1: Audio & HD Haptics (`x=336..644, y=52..308`)
         st.hdr_grp_audio = create_ctrl(st, hwnd, h_inst, "STATIC", tr.grp_audio_haptics, SS_LEFT, 348, 60, 284, 17, 0, FontKind::Section);
@@ -1644,6 +1664,7 @@ mod imp {
             st.cmb_idle_off,
             st.cmb_trig_cap,
             st.cmb_lightbar,
+            st.cmb_idle_lightbar,
             st.cmb_led_bright,
             st.cmb_bt_buf,
             st.cmb_max_lat,
@@ -1690,6 +1711,8 @@ mod imp {
             st.cmb_trig_cap,
             st.lbl_lightbar,
             st.cmb_lightbar,
+            st.lbl_idle_lightbar,
+            st.cmb_idle_lightbar,
             st.lbl_led_bright,
             st.cmb_led_bright,
             st.hdr_grp_audio,
@@ -1855,6 +1878,7 @@ mod imp {
             st.lbl_idle_off,
             st.lbl_trig_cap,
             st.lbl_lightbar,
+            st.lbl_idle_lightbar,
             st.lbl_led_bright,
             st.hdr_grp_audio,
             st.lbl_gain,
@@ -1999,6 +2023,26 @@ mod imp {
             },
             _ => LightbarMode::GameNative,
         };
+        s.idle_lightbar_mode = match get_combo(st.cmb_idle_lightbar) {
+            1 => IdleLightbarMode::BatteryCharge,
+            2 => IdleLightbarMode::StaticRgb(255, 165, 0),
+            3 => IdleLightbarMode::StaticRgb(20, 220, 120),
+            4 => match prev.idle_lightbar_mode {
+                IdleLightbarMode::StaticRgb(r, g, b)
+                    if (r, g, b) != (0, 110, 255)
+                        && (r, g, b) != (255, 165, 0)
+                        && (r, g, b) != (20, 220, 120) =>
+                {
+                    IdleLightbarMode::StaticRgb(r, g, b)
+                }
+                _ => IdleLightbarMode::StaticRgb(220, 230, 255),
+            },
+            _ => IdleLightbarMode::StaticRgb(0, 110, 255),
+        };
+        st.set_enabled(
+            st.cmb_idle_lightbar,
+            s.lightbar_mode == LightbarMode::GameNative,
+        );
         s.led_brightness = (get_combo(st.cmb_led_bright) as u8).min(2);
         s.bt_buffer_length = match get_combo(st.cmb_bt_buf) {
             0 => 32,
@@ -2872,6 +2916,7 @@ mod imp {
                         | ID_CMB_IDLE_OFF
                         | ID_CMB_TRIG_CAP
                         | ID_CMB_LIGHTBAR
+                        | ID_CMB_IDLE_LIGHTBAR
                         | ID_CMB_LED_BRIGHT
                         | ID_CMB_BT_BUF
                         | ID_CMB_MAX_LAT

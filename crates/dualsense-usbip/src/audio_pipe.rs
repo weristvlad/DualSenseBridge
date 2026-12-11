@@ -12,6 +12,36 @@ use dualsense_core::{
     bt_build_audio_control, bt_build_haptics_0x32, SincResampler512To480,
 };
 
+/// Lightbar indicator shown when connected over Bluetooth and NOT actively driven by a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleLightbarMode {
+    /// Show a single solid color (default: PlayStation Blue `(0, 110, 255)`).
+    StaticRgb(u8, u8, u8),
+    /// Live battery charge indicator (Green >=60%, Amber 25-59%, Red <25%).
+    BatteryCharge,
+}
+
+#[inline]
+pub fn battery_gradient_rgb(battery_percent: u8) -> (u8, u8, u8) {
+    if battery_percent >= 60 {
+        (20, 220, 120)
+    } else if battery_percent >= 25 {
+        (255, 170, 20)
+    } else {
+        (255, 30, 30)
+    }
+}
+
+impl IdleLightbarMode {
+    #[inline]
+    pub fn resolve_rgb(self, battery_percent: u8) -> (u8, u8, u8) {
+        match self {
+            Self::StaticRgb(r, g, b) => (r, g, b),
+            Self::BatteryCharge => battery_gradient_rgb(battery_percent),
+        }
+    }
+}
+
 /// Optional user overrides applied transparently to Death Stranding 2 / game `0x02` output reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightbarMode {
@@ -37,6 +67,8 @@ pub struct BridgeAudioOptions {
     /// Optional trigger force reduction cap (0 = full 100% native force, 1..7 = -12.5% per step).
     pub trigger_power_cap: u8,
     pub lightbar_mode: LightbarMode,
+    /// Color / battery charge indicator kept visible when no game is controlling the lightbar.
+    pub idle_lightbar_mode: IdleLightbarMode,
     /// Player LED brightness (0 = High, 1 = Medium, 2 = Low).
     pub led_brightness: u8,
 }
@@ -54,6 +86,7 @@ impl Default for BridgeAudioOptions {
             mic_duplex_enabled: false,
             trigger_power_cap: 0,
             lightbar_mode: LightbarMode::GameNative,
+            idle_lightbar_mode: IdleLightbarMode::StaticRgb(0, 110, 255),
             led_brightness: 0,
         }
     }
@@ -1321,7 +1354,27 @@ pub fn patch_usb_output_0x02_ext(
 
     // Optional Lightbar override (default is GameNative so Death Stranding 2 controls BB/chiral LEDs)
     match opts.lightbar_mode {
-        LightbarMode::GameNative => {}
+        LightbarMode::GameNative => {
+            let releases = (c[1] & 0x08) != 0;
+            let light_out = (c[38] & 0x02) != 0 && c[41] == 0x02;
+            let sets_black = (c[1] & 0x04) != 0 && c[44] == 0 && c[45] == 0 && c[46] == 0;
+            // When a game releases LEDs, sends LightOut, or Steam/desktop zeroes RGB while no 4-ch
+            // game audio stream is active, keep the controller visibly lit with `idle_lightbar_mode`!
+            if releases || light_out || (sets_black && !haptics_active) {
+                let (r, g, b) = opts.idle_lightbar_mode.resolve_rgb(battery_percent);
+                c[1] |= 0x04;
+                c[1] &= !0x08;
+                if light_out {
+                    c[38] &= !0x02;
+                }
+                c[44] = r;
+                c[45] = g;
+                c[46] = b;
+                if (c[1] & 0x10) != 0 && c[43] == 0 {
+                    c[43] = 0x04;
+                }
+            }
+        }
         LightbarMode::StaticRgb(r, g, b) => {
             c[1] |= 0x04;
             c[1] &= !0x08; // Clear ResetLights so override never gets wiped
@@ -1333,13 +1386,7 @@ pub fn patch_usb_output_0x02_ext(
             c[46] = b;
         }
         LightbarMode::BatteryGradient => {
-            let (r, g, b) = if battery_percent >= 60 {
-                (20, 220, 120)
-            } else if battery_percent >= 25 {
-                (255, 170, 20)
-            } else {
-                (255, 30, 30)
-            };
+            let (r, g, b) = battery_gradient_rgb(battery_percent);
             c[1] |= 0x04;
             c[1] &= !0x08;
             if (c[38] & 0x02) != 0 && c[41] == 0x01 {

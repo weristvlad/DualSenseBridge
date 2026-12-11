@@ -2,6 +2,13 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.5] - 2026-12-11
+
+### Added
+- **Always-Lit Idle Lightbar Setting (`When Not In Game` / `Вне игры (простой)`)**:
+  - Added a dedicated setting in **Settings -> Triggers, Power & Lightbar** (`IdleLightbarMode` in [`config.rs`](crates/dualsense-win/src/config.rs) & [`ui_win32.rs`](crates/dualsense-win/src/ui_win32.rs)) to keep the Bluetooth DualSense visibly lit whenever you are on the desktop or not in a game: choose a single solid color (**PlayStation Blue**, **Amber**, **Emerald Green**, **Clean White**) or a live **Battery Charge Indicator** (Green ≥60%, Amber 25–59%, Red <25%).
+  - In **Game Native** mode, the idle lightbar automatically stays lit on connect (re-armed after firmware boot fade so initial battery level is accurate), whenever Steam/desktop zeroes RGB outside games, and immediately when closing a game or detaching the virtual USB controller (`release_leds` / `LightOut` / audio stream close), while passing real in-game RGB colors straight through during gameplay.
+
 ## [0.2.4] - 2026-12-09
 
 ### Fixed

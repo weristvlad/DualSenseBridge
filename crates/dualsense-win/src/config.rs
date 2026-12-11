@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use dualsense_usbip::{BridgeAudioOptions, LightbarMode};
+use dualsense_usbip::{BridgeAudioOptions, IdleLightbarMode, LightbarMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BridgeSettings {
@@ -22,6 +22,7 @@ pub struct BridgeSettings {
     pub max_haptic_latency_ms: usize,
     pub trigger_power_cap: u8,
     pub lightbar_mode: LightbarMode,
+    pub idle_lightbar_mode: IdleLightbarMode,
     pub led_brightness: u8,
     pub idle_power_off_minutes: u32,
     pub start_with_windows: bool,
@@ -50,6 +51,7 @@ impl Default for BridgeSettings {
             max_haptic_latency_ms: 60,
             trigger_power_cap: 0,
             lightbar_mode: LightbarMode::GameNative,
+            idle_lightbar_mode: IdleLightbarMode::StaticRgb(0, 110, 255),
             led_brightness: 0,
             idle_power_off_minutes: 0,
             start_with_windows: false,
@@ -80,6 +82,7 @@ impl BridgeSettings {
             mic_duplex_enabled: self.mic_duplex_enabled,
             trigger_power_cap: self.trigger_power_cap.min(7),
             lightbar_mode: self.lightbar_mode,
+            idle_lightbar_mode: self.idle_lightbar_mode,
             led_brightness: self.led_brightness.min(2),
         }
     }
@@ -128,6 +131,10 @@ impl BridgeSettings {
             LightbarMode::BatteryGradient => ("battery", 0u8, 220u8, 120u8),
             LightbarMode::StaticRgb(r, g, b) => ("static", r, g, b),
         };
+        let (idle_lb_kind, idle_lb_r, idle_lb_g, idle_lb_b) = match self.idle_lightbar_mode {
+            IdleLightbarMode::BatteryCharge => ("battery", 20u8, 220u8, 120u8),
+            IdleLightbarMode::StaticRgb(r, g, b) => ("static", r, g, b),
+        };
         let safe_gain = if self.haptics_gain.is_finite() {
             self.haptics_gain.clamp(0.1, 4.0)
         } else {
@@ -158,6 +165,10 @@ impl BridgeSettings {
   \"lightbar_r\": {},\n\
   \"lightbar_g\": {},\n\
   \"lightbar_b\": {},\n\
+  \"idle_lightbar_mode\": \"{}\",\n\
+  \"idle_lightbar_r\": {},\n\
+  \"idle_lightbar_g\": {},\n\
+  \"idle_lightbar_b\": {},\n\
   \"led_brightness\": {},\n\
   \"idle_power_off_minutes\": {},\n\
   \"start_with_windows\": {},\n\
@@ -185,6 +196,10 @@ impl BridgeSettings {
             lb_r,
             lb_g,
             lb_b,
+            idle_lb_kind,
+            idle_lb_r,
+            idle_lb_g,
+            idle_lb_b,
             self.led_brightness,
             self.idle_power_off_minutes,
             self.start_with_windows,
@@ -202,6 +217,10 @@ impl BridgeSettings {
         let mut lb_r = 0u8;
         let mut lb_g = 140u8;
         let mut lb_b = 255u8;
+        let mut idle_lb_kind = String::from("static");
+        let mut idle_lb_r = 0u8;
+        let mut idle_lb_g = 110u8;
+        let mut idle_lb_b = 255u8;
 
         let clean = text
             .trim_start_matches('\u{FEFF}')
@@ -266,6 +285,10 @@ impl BridgeSettings {
                 "lightbar_r" => if let Ok(v) = val.parse::<u8>() { lb_r = v; },
                 "lightbar_g" => if let Ok(v) = val.parse::<u8>() { lb_g = v; },
                 "lightbar_b" => if let Ok(v) = val.parse::<u8>() { lb_b = v; },
+                "idle_lightbar_mode" => idle_lb_kind = val.to_string(),
+                "idle_lightbar_r" => if let Ok(v) = val.parse::<u8>() { idle_lb_r = v; },
+                "idle_lightbar_g" => if let Ok(v) = val.parse::<u8>() { idle_lb_g = v; },
+                "idle_lightbar_b" => if let Ok(v) = val.parse::<u8>() { idle_lb_b = v; },
                 "led_brightness" => if let Ok(v) = val.parse::<u8>() { s.led_brightness = v.min(2); },
                 "idle_power_off_minutes" => if let Ok(v) = val.parse::<u32>() { s.idle_power_off_minutes = v.min(180); },
                 "start_with_windows" => if let Ok(b) = val.parse() { s.start_with_windows = b; },
@@ -289,6 +312,10 @@ impl BridgeSettings {
             "static" => LightbarMode::StaticRgb(lb_r, lb_g, lb_b),
             _ => LightbarMode::GameNative,
         };
+        s.idle_lightbar_mode = match idle_lb_kind.as_str() {
+            "battery" => IdleLightbarMode::BatteryCharge,
+            _ => IdleLightbarMode::StaticRgb(idle_lb_r, idle_lb_g, idle_lb_b),
+        };
         s
     }
 }
@@ -304,6 +331,7 @@ mod tests {
         s.bt_buffer_length = 56;
         s.trigger_power_cap = 2;
         s.lightbar_mode = LightbarMode::StaticRgb(0, 180, 255);
+        s.idle_lightbar_mode = IdleLightbarMode::BatteryCharge;
         s.idle_power_off_minutes = 15;
         s.start_with_windows = true;
         s.weak_bt_mode = true;
@@ -320,5 +348,12 @@ mod tests {
                 .join(" ")
         );
         assert_eq!(s, BridgeSettings::from_json(&single_line));
+
+        // Legacy settings JSON without idle_lightbar_mode must default cleanly to PS Blue (0, 110, 255)
+        let legacy = BridgeSettings::from_json(r#"{"lightbar_mode": "game_native"}"#);
+        assert_eq!(
+            legacy.idle_lightbar_mode,
+            IdleLightbarMode::StaticRgb(0, 110, 255)
+        );
     }
 }

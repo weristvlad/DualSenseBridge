@@ -97,6 +97,7 @@ pub struct Strings {
     pub lbl_idle_off: &'static str,
     pub lbl_trigger_cap: &'static str,
     pub lbl_lightbar: &'static str,
+    pub lbl_idle_lightbar: &'static str,
     pub lbl_led_bright: &'static str,
 
     pub chk_speaker: &'static str,
@@ -140,6 +141,7 @@ pub struct Strings {
     pub idle_opts: [&'static str; 5],
     pub trig_cap_opts: [&'static str; 5],
     pub lightbar_opts: [&'static str; 5],
+    pub idle_lightbar_opts: [&'static str; 5],
     pub led_bright_opts: [&'static str; 3],
     pub bt_buf_opts: [&'static str; 5],
     pub max_lat_opts: [&'static str; 5],
@@ -223,7 +225,8 @@ pub const STR_EN: Strings = Strings {
     lbl_idle_off: "Idle Auto Power-Off:",
     lbl_trigger_cap: "Adaptive Trigger Force Cap:",
     lbl_lightbar: "Lightbar Mode:",
-    lbl_led_bright: "Player LED Brightness:",
+    lbl_idle_lightbar: "When Not In Game:",
+    lbl_led_bright: "Brightness:",
 
     chk_speaker: "Controller Speaker & 3.5mm Audio (Opus)",
     chk_mute_silent: "Auto-Mute Speaker Amp When Silent",
@@ -281,7 +284,14 @@ pub const STR_EN: Strings = Strings {
         "Static Amber",
         "Static White",
     ],
-    led_bright_opts: ["High (Bright)", "Medium", "Low (Dim)"],
+    idle_lightbar_opts: [
+        "PlayStation Blue (One Color)",
+        "Battery Charge (Green -> Red)",
+        "Amber (One Color)",
+        "Emerald Green (One Color)",
+        "Clean White (One Color)",
+    ],
+    led_bright_opts: ["High", "Medium", "Low"],
     bt_buf_opts: [
         "32 (Ultra-Low Latency)",
         "36 (Low Latency)",
@@ -375,7 +385,8 @@ pub const STR_RU: Strings = Strings {
     lbl_idle_off: "Автовыключение при простое:",
     lbl_trigger_cap: "Ограничение силы курков:",
     lbl_lightbar: "Режим подсветки:",
-    lbl_led_bright: "Яркость индикаторов:",
+    lbl_idle_lightbar: "Вне игры (простой):",
+    lbl_led_bright: "Яркость:",
 
     chk_speaker: "Динамик и 3.5 мм аудио (Opus)",
     chk_mute_silent: "Глушить усилитель динамика в тишине",
@@ -432,6 +443,13 @@ pub const STR_RU: Strings = Strings {
         "Статичный синий PlayStation",
         "Статичный янтарный",
         "Статичный белый",
+    ],
+    idle_lightbar_opts: [
+        "Синий PS (один цвет)",
+        "Заряд батареи (зел. -> красн.)",
+        "Янтарный (один цвет)",
+        "Изумрудный (один цвет)",
+        "Белый (один цвет)",
     ],
     led_bright_opts: ["Высокая", "Средняя", "Низкая"],
     bt_buf_opts: [

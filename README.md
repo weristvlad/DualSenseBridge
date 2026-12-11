@@ -38,7 +38,6 @@ Windows games that use Sony's native PC controller SDK (`libScePad`) normally re
 - `crates/dualsense-win` — Native Win32 Settings + 2D Hardware Test + System Tray Windows driver (`DualSenseBridge.exe`).
 - `crates/dualsense-installer` — Standalone native Win32 all-in-one Setup Wizard (`DualSenseBridge-Setup-x64.exe`).
 - `crates/ds-lab-cli` — CLI hardware/protocol inspector.
-- `apps/DualSenseLab` — macOS SwiftUI hardware playground app.
 - `docs/DUALSENSE_PROTOCOL.md` — DualSense USB & Bluetooth protocol reference.
 - `scripts/windows/` — Windows MSVC build script & macOS MinGW cross-compiler installer builder.
 

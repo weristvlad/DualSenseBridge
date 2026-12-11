@@ -11,11 +11,8 @@
 *.zip
 *.tar.gz
 
-# Swift / macOS build outputs
-apps/DualSenseLab/.build/
-apps/DualSenseLab/*.app/
-*.xcarchive
-*.dSYM
+# Local test playground (keep local only, do not track on GitHub)
+/apps/
 
 # Local firmware research dumps & analysis caches (do not commit proprietary binaries)
 /firmware/

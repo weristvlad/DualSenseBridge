@@ -2,6 +2,20 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.6] - 2026-12-30
+
+### Fixed
+- **Bluetooth Game Lightbar Passthrough (*The Last of Us Part II* / `libScePad`)**:
+  - Preserved non-zero in-game RGB colors in `GameNative` mode when co-set with `LightOut` (`0x02`), `LightOn` (`0x01`), or `ResetLights` (`0x08`), stripping conflicting `lightbar_setup` / `ResetLights` flags so Bluetooth firmware never fades out or pulses over game colors (and cleared both `LightOn` and `LightOut` in `StaticRgb` / `BatteryGradient`).
+  - Fixed `PendingStateTx::push_usb_0x02` coalescing so fresh RGB updates clear stale `lightbar_setup` flags and pure `LightOut` clears stale RGB.
+  - Kept game Lightbar state cached while BT is disconnected (and across `cleanup_bt_session` / `run_bluetooth_session` / `SET_INTERFACE(1, 0)` audio pauses while non-zero) so hot-switching USB cable ↔ Bluetooth without restarting the game immediately restores the game's color.
+  - Added `rearm_lightbar_unlock` to re-unlock and re-apply the active Lightbar 450 ms after connect and upon Simple `0x01` → Enhanced `0x31` transitions (along with audio control/speaker init), and cleared `last_usb_output` dedup on synthetic Lightbar writes.
+
+### Changed
+- **Authentic Pure PlayStation Blue Default Lightbar Color**:
+  - Replaced cyan-tinted default PlayStation Blue (`(0, 110, 255)` idle / `(0, 140, 255)` static) with pure `PLAYSTATION_BLUE_RGB = (0, 0, 255)` across `dualsense-usbip`, `bridge.rs`, `config.rs`, and `ui_win32.rs`.
+  - Added automatic migration of legacy v0.2.5 `(0, 110, 255)` / `(0, 140, 255)` `settings.json` values to `(0, 0, 255)`.
+
 ## [0.2.5] - 2026-12-11
 
 ### Added

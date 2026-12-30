@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use dualsense_usbip::{BridgeAudioOptions, IdleLightbarMode, LightbarMode};
+use dualsense_usbip::{
+    BridgeAudioOptions, IdleLightbarMode, LightbarMode, PLAYSTATION_BLUE_RGB,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BridgeSettings {
@@ -51,7 +53,11 @@ impl Default for BridgeSettings {
             max_haptic_latency_ms: 60,
             trigger_power_cap: 0,
             lightbar_mode: LightbarMode::GameNative,
-            idle_lightbar_mode: IdleLightbarMode::StaticRgb(0, 110, 255),
+            idle_lightbar_mode: IdleLightbarMode::StaticRgb(
+                PLAYSTATION_BLUE_RGB.0,
+                PLAYSTATION_BLUE_RGB.1,
+                PLAYSTATION_BLUE_RGB.2,
+            ),
             led_brightness: 0,
             idle_power_off_minutes: 0,
             start_with_windows: false,
@@ -127,7 +133,12 @@ impl BridgeSettings {
 
     pub fn to_json(&self) -> String {
         let (lb_kind, lb_r, lb_g, lb_b) = match self.lightbar_mode {
-            LightbarMode::GameNative => ("game_native", 0u8, 140u8, 255u8),
+            LightbarMode::GameNative => (
+                "game_native",
+                PLAYSTATION_BLUE_RGB.0,
+                PLAYSTATION_BLUE_RGB.1,
+                PLAYSTATION_BLUE_RGB.2,
+            ),
             LightbarMode::BatteryGradient => ("battery", 0u8, 220u8, 120u8),
             LightbarMode::StaticRgb(r, g, b) => ("static", r, g, b),
         };
@@ -214,13 +225,13 @@ impl BridgeSettings {
     pub fn from_json(text: &str) -> Self {
         let mut s = Self::default();
         let mut lb_kind = String::from("game_native");
-        let mut lb_r = 0u8;
-        let mut lb_g = 140u8;
-        let mut lb_b = 255u8;
+        let mut lb_r = PLAYSTATION_BLUE_RGB.0;
+        let mut lb_g = PLAYSTATION_BLUE_RGB.1;
+        let mut lb_b = PLAYSTATION_BLUE_RGB.2;
         let mut idle_lb_kind = String::from("static");
-        let mut idle_lb_r = 0u8;
-        let mut idle_lb_g = 110u8;
-        let mut idle_lb_b = 255u8;
+        let mut idle_lb_r = PLAYSTATION_BLUE_RGB.0;
+        let mut idle_lb_g = PLAYSTATION_BLUE_RGB.1;
+        let mut idle_lb_b = PLAYSTATION_BLUE_RGB.2;
 
         let clean = text
             .trim_start_matches('\u{FEFF}')
@@ -309,12 +320,34 @@ impl BridgeSettings {
 
         s.lightbar_mode = match lb_kind.as_str() {
             "battery" => LightbarMode::BatteryGradient,
-            "static" => LightbarMode::StaticRgb(lb_r, lb_g, lb_b),
+            "static" => {
+                // Migrate legacy v0.2.5 cyan-tinted PlayStation Blue default to pure (0, 0, 255)
+                if (lb_r, lb_g, lb_b) == (0, 140, 255) {
+                    LightbarMode::StaticRgb(
+                        PLAYSTATION_BLUE_RGB.0,
+                        PLAYSTATION_BLUE_RGB.1,
+                        PLAYSTATION_BLUE_RGB.2,
+                    )
+                } else {
+                    LightbarMode::StaticRgb(lb_r, lb_g, lb_b)
+                }
+            }
             _ => LightbarMode::GameNative,
         };
         s.idle_lightbar_mode = match idle_lb_kind.as_str() {
             "battery" => IdleLightbarMode::BatteryCharge,
-            _ => IdleLightbarMode::StaticRgb(idle_lb_r, idle_lb_g, idle_lb_b),
+            _ => {
+                // Migrate legacy v0.2.5 cyan-tinted PlayStation Blue default to pure (0, 0, 255)
+                if (idle_lb_r, idle_lb_g, idle_lb_b) == (0, 110, 255) {
+                    IdleLightbarMode::StaticRgb(
+                        PLAYSTATION_BLUE_RGB.0,
+                        PLAYSTATION_BLUE_RGB.1,
+                        PLAYSTATION_BLUE_RGB.2,
+                    )
+                } else {
+                    IdleLightbarMode::StaticRgb(idle_lb_r, idle_lb_g, idle_lb_b)
+                }
+            }
         };
         s
     }
@@ -349,11 +382,28 @@ mod tests {
         );
         assert_eq!(s, BridgeSettings::from_json(&single_line));
 
-        // Legacy settings JSON without idle_lightbar_mode must default cleanly to PS Blue (0, 110, 255)
+        // Legacy settings JSON without idle_lightbar_mode must default cleanly to pure PS Blue (0, 0, 255)
         let legacy = BridgeSettings::from_json(r#"{"lightbar_mode": "game_native"}"#);
         assert_eq!(
             legacy.idle_lightbar_mode,
-            IdleLightbarMode::StaticRgb(0, 110, 255)
+            IdleLightbarMode::StaticRgb(0, 0, 255)
+        );
+
+        // Legacy v0.2.5 cyan-tinted PlayStation Blue values migrate automatically to pure (0, 0, 255)
+        let migrated_idle = BridgeSettings::from_json(
+            r#"{"idle_lightbar_mode": "static", "idle_lightbar_r": 0, "idle_lightbar_g": 110, "idle_lightbar_b": 255}"#,
+        );
+        assert_eq!(
+            migrated_idle.idle_lightbar_mode,
+            IdleLightbarMode::StaticRgb(0, 0, 255)
+        );
+
+        let migrated_static = BridgeSettings::from_json(
+            r#"{"lightbar_mode": "static", "lightbar_r": 0, "lightbar_g": 140, "lightbar_b": 255}"#,
+        );
+        assert_eq!(
+            migrated_static.lightbar_mode,
+            LightbarMode::StaticRgb(0, 0, 255)
         );
     }
 }

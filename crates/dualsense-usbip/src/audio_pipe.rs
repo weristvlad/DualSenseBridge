@@ -12,10 +12,13 @@ use dualsense_core::{
     bt_build_audio_control, bt_build_haptics_0x32, SincResampler512To480,
 };
 
+/// Authentic pure PlayStation Blue RGB (matches DualSense firmware blue without cyan tint).
+pub const PLAYSTATION_BLUE_RGB: (u8, u8, u8) = (0, 0, 255);
+
 /// Lightbar indicator shown when connected over Bluetooth and NOT actively driven by a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleLightbarMode {
-    /// Show a single solid color (default: PlayStation Blue `(0, 110, 255)`).
+    /// Show a single solid color (default: PlayStation Blue `(0, 0, 255)`).
     StaticRgb(u8, u8, u8),
     /// Live battery charge indicator (Green >=60%, Amber 25-59%, Red <25%).
     BatteryCharge,
@@ -86,7 +89,11 @@ impl Default for BridgeAudioOptions {
             mic_duplex_enabled: false,
             trigger_power_cap: 0,
             lightbar_mode: LightbarMode::GameNative,
-            idle_lightbar_mode: IdleLightbarMode::StaticRgb(0, 110, 255),
+            idle_lightbar_mode: IdleLightbarMode::StaticRgb(
+                PLAYSTATION_BLUE_RGB.0,
+                PLAYSTATION_BLUE_RGB.1,
+                PLAYSTATION_BLUE_RGB.2,
+            ),
             led_brightness: 0,
         }
     }
@@ -1352,20 +1359,34 @@ pub fn patch_usb_output_0x02_ext(
         c[36] = existing_hap | (capped_trig << 4);
     }
 
-    // Optional Lightbar override (default is GameNative so Death Stranding 2 controls BB/chiral LEDs)
+    // Optional Lightbar override (default is GameNative so Death Stranding 2 / TLOU2 control LEDs)
+    let sets_rgb = (c[1] & 0x04) != 0;
+    let has_nonzero_rgb = sets_rgb && (c[44] | c[45] | c[46]) != 0;
+    let releases = (c[1] & 0x08) != 0;
+    let lightbar_setup_en = (c[38] & 0x02) != 0;
+    let light_on = lightbar_setup_en && c[41] == 0x01;
+    let light_out = lightbar_setup_en && c[41] == 0x02;
+    let sets_black = sets_rgb && !has_nonzero_rgb;
+
     match opts.lightbar_mode {
         LightbarMode::GameNative => {
-            let releases = (c[1] & 0x08) != 0;
-            let light_out = (c[38] & 0x02) != 0 && c[41] == 0x02;
-            let sets_black = (c[1] & 0x04) != 0 && c[44] == 0 && c[45] == 0 && c[46] == 0;
-            // When a game releases LEDs, sends LightOut, or Steam/desktop zeroes RGB while no 4-ch
-            // game audio stream is active, keep the controller visibly lit with `idle_lightbar_mode`!
-            if releases || light_out || (sets_black && !haptics_active) {
+            if has_nonzero_rgb {
+                // Keep real game RGB untouched and strip co-set ResetLights / LightOut / LightOn
+                // so libScePad setup flags never trigger BT fade-out or boot pulse over game color.
+                c[1] &= !0x08;
+                if lightbar_setup_en {
+                    c[38] &= !0x02;
+                    c[41] = 0;
+                }
+            } else if releases || light_out || (sets_black && !haptics_active) {
+                // When a game releases LEDs, sends LightOut, or Steam/desktop zeroes RGB while no 4-ch
+                // game audio stream is active, keep the controller visibly lit with `idle_lightbar_mode`!
                 let (r, g, b) = opts.idle_lightbar_mode.resolve_rgb(battery_percent);
                 c[1] |= 0x04;
                 c[1] &= !0x08;
-                if light_out {
+                if lightbar_setup_en {
                     c[38] &= !0x02;
+                    c[41] = 0;
                 }
                 c[44] = r;
                 c[45] = g;
@@ -1373,13 +1394,18 @@ pub fn patch_usb_output_0x02_ext(
                 if (c[1] & 0x10) != 0 && c[43] == 0 {
                     c[43] = 0x04;
                 }
+            } else if light_on {
+                // Prevent LIGHT_ON (0x01) from re-engaging DualSense BT's firmware blue pulse animation.
+                c[38] &= !0x02;
+                c[41] = 0;
             }
         }
         LightbarMode::StaticRgb(r, g, b) => {
             c[1] |= 0x04;
             c[1] &= !0x08; // Clear ResetLights so override never gets wiped
-            if (c[38] & 0x02) != 0 && c[41] == 0x01 {
+            if lightbar_setup_en {
                 c[38] &= !0x02;
+                c[41] = 0;
             }
             c[44] = r;
             c[45] = g;
@@ -1389,8 +1415,9 @@ pub fn patch_usb_output_0x02_ext(
             let (r, g, b) = battery_gradient_rgb(battery_percent);
             c[1] |= 0x04;
             c[1] &= !0x08;
-            if (c[38] & 0x02) != 0 && c[41] == 0x01 {
+            if lightbar_setup_en {
                 c[38] &= !0x02;
+                c[41] = 0;
             }
             c[44] = r;
             c[45] = g;

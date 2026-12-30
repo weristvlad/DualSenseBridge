@@ -16,7 +16,7 @@ use dualsense_core::triggers::TriggerEffect;
 use dualsense_usbip::{
     battery_gradient_rgb, bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01,
     BridgeAudioPipeline, BtProtocolState, IdleLightbarMode, LightbarMode, UsbIpServer,
-    VirtualDualSense, VirtualDualSenseHooks, DUALSENSE_EDGE_PID,
+    VirtualDualSense, VirtualDualSenseHooks, DUALSENSE_EDGE_PID, PLAYSTATION_BLUE_RGB,
 };
 
 use crate::config::BridgeSettings;
@@ -534,6 +534,7 @@ struct PendingStateTx {
     vol_sync: Option<(u8, bool)>,
     audio_ctrl: Option<bool>,
     speaker_init: bool,
+    rearm_lightbar_unlock: bool,
     keepalive: bool,
     test_lightbar: Option<(u8, u8, u8, u8)>,
     set_features: VecDeque<(u8, Vec<u8>)>,
@@ -548,6 +549,7 @@ impl PendingStateTx {
             vol_sync: None,
             audio_ctrl: None,
             speaker_init: false,
+            rearm_lightbar_unlock: false,
             keepalive: false,
             test_lightbar: None,
             set_features: VecDeque::new(),
@@ -561,6 +563,7 @@ impl PendingStateTx {
         self.vol_sync = None;
         self.audio_ctrl = None;
         self.speaker_init = false;
+        self.rearm_lightbar_unlock = false;
         self.keepalive = false;
         self.test_lightbar = None;
         self.set_features.clear();
@@ -662,9 +665,18 @@ impl PendingStateTx {
                     dst[2] |= 0x04;
                     dst[2] &= !0x08; // Fresh Lightbar RGB supersedes prior release_leds
                     dst[45..48].copy_from_slice(&incoming[45..48]);
-                } else if (f1 & 0x08) != 0 {
-                    dst[2] |= 0x08;
-                    dst[2] &= !0x04;
+                    // Clear stale LightOut/LightOn setup so it never poisons a fresh RGB update
+                    dst[39] &= !0x02;
+                    dst[42] = 0;
+                } else {
+                    if len > 42 && (f2 & 0x02) != 0 && incoming[42] == 0x02 {
+                        // Pure LightOut without RGB supersedes an earlier queued RGB
+                        dst[2] &= !0x04;
+                    }
+                    if (f1 & 0x08) != 0 {
+                        dst[2] |= 0x08;
+                        dst[2] &= !0x04;
+                    }
                 }
                 // Preserve DualSense Edge tail bytes unless a full 64B Edge report explicitly clears them
                 if len == 64 {
@@ -1463,12 +1475,21 @@ impl BridgeManager {
                         .store(alt != 0, Ordering::Relaxed);
                     if alt == 0 {
                         mgr_itf.audio_pipe.clear();
-                        if let Ok(mut g) = mgr_itf.shared.lock() {
-                            g.game_lightbar_active = false;
-                            g.last_game_lightbar = None;
-                            g.last_battery_lightbar_tier = None;
+                        let reset_idle = if let Ok(mut g) = mgr_itf.shared.lock() {
+                            if g.last_game_lightbar == Some((0, 0, 0)) {
+                                g.game_lightbar_active = false;
+                                g.last_game_lightbar = None;
+                                g.last_battery_lightbar_tier = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if reset_idle {
+                            mgr_itf.apply_current_lightbar_async();
                         }
-                        mgr_itf.apply_current_lightbar_async();
                     } else {
                         let mgr_mix = Arc::clone(&mgr_itf);
                         let _ = thread::Builder::new()
@@ -1632,9 +1653,7 @@ impl BridgeManager {
                 g.last_game_r2_mode = 0;
                 g.last_game_l2_mode = 0;
                 g.last_game_trig_cap = 0;
-                g.last_game_lightbar = None;
                 g.last_battery_lightbar_tier = None;
-                g.game_lightbar_active = false;
                 g.connect_lightbar_rearm_at = None;
                 g.radio_profile = radio_prof;
                 g.telemetry.reset(true);
@@ -1702,9 +1721,9 @@ impl BridgeManager {
                 last_activity: Instant::now(),
                 last_controls: None,
             });
-            // Re-apply idle color/charge indicator 350 ms after connect once firmware boot fade settles
-            // and initial 0x31 battery reports have updated `battery_percent`
-            g.connect_lightbar_rearm_at = Some(Instant::now() + Duration::from_millis(350));
+            // Re-unlock & re-apply lightbar 450 ms after connect once firmware boot fade settles
+            // (restores game color if active, or idle color/battery charge once 0x31 battery arrives)
+            g.connect_lightbar_rearm_at = Some(Instant::now() + Duration::from_millis(450));
         }
         self.bt_connected_flag.store(true, Ordering::SeqCst);
 
@@ -1796,6 +1815,23 @@ impl BridgeManager {
                                         );
                                     }
                                 }
+                                let (mic_duplex, spk_en) = self
+                                    .shared
+                                    .lock()
+                                    .ok()
+                                    .map(|g| {
+                                        (g.settings.mic_duplex_enabled, g.settings.speaker_enabled)
+                                    })
+                                    .unwrap_or((false, true));
+                                let (lock, cvar) = &*self.out_tx_queue;
+                                if let Ok(mut q) = lock.lock() {
+                                    q.rearm_lightbar_unlock = true;
+                                    q.audio_ctrl = Some(mic_duplex);
+                                    if spk_en {
+                                        q.speaker_init = true;
+                                    }
+                                    cvar.notify_one();
+                                }
                             }
                         }
                     }
@@ -1822,8 +1858,8 @@ impl BridgeManager {
             g.headphones_plugged = false;
             g.hidhide_cloaked = false;
             g.last_input = DualSenseInput::default();
-            g.last_game_lightbar = None;
-            g.game_lightbar_active = false;
+            // Keep `last_game_lightbar` / `game_lightbar_active` intact while the Virtual USB pad
+            // remains attached so hot-switching USB cable <-> BT restores the game's LED immediately.
             g.connect_lightbar_rearm_at = None;
             g.last_battery_lightbar_tier = None;
             g.telemetry.reset(false);
@@ -1852,6 +1888,7 @@ impl BridgeManager {
         let mut queue_keepalive = false;
         let mut check_silent_mute = false;
         let mut refresh_lightbar = false;
+        let mut rearm_lightbar_unlock = false;
 
         if let Ok(mut g) = self.shared.lock() {
             g.telemetry.record_input(now);
@@ -1881,9 +1918,7 @@ impl BridgeManager {
             if let Some(rearm) = g.connect_lightbar_rearm_at {
                 if now >= rearm {
                     g.connect_lightbar_rearm_at = None;
-                    if !g.game_lightbar_active {
-                        refresh_lightbar = true;
-                    }
+                    rearm_lightbar_unlock = true;
                 }
             }
             if g.settings.lightbar_mode == LightbarMode::GameNative
@@ -1945,7 +1980,13 @@ impl BridgeManager {
             }
         }
 
-        if refresh_lightbar {
+        if rearm_lightbar_unlock {
+            let (lock, cvar) = &*self.out_tx_queue;
+            if let Ok(mut q) = lock.lock() {
+                q.rearm_lightbar_unlock = true;
+                cvar.notify_one();
+            }
+        } else if refresh_lightbar {
             self.apply_current_lightbar_async();
         }
         if check_silent_mute {
@@ -2087,9 +2128,8 @@ impl BridgeManager {
             let Ok(mut g) = self.shared.lock() else {
                 return;
             };
-            if g.active.is_none() {
-                return;
-            }
+            // Always cache game trigger/lightbar state even while BT is disconnected so
+            // hot-switching USB cable <-> BT without restarting a game restores its color immediately!
             if usb_0x02.len() > 22 {
                 if (usb_0x02[1] & 0x04) != 0 {
                     g.last_game_r2_mode = usb_0x02[11];
@@ -2102,23 +2142,36 @@ impl BridgeManager {
                 g.last_game_trig_cap = (usb_0x02[37] >> 4) & 0x0F;
             }
             let audio_live = self.audio_stream_live_flag.load(Ordering::Relaxed);
-            if usb_0x02.len() >= 48 && (usb_0x02[2] & 0x04) != 0 {
-                let rgb = (usb_0x02[45], usb_0x02[46], usb_0x02[47]);
-                if (rgb.0 | rgb.1 | rgb.2) != 0 || audio_live {
-                    g.last_game_lightbar = Some(rgb);
+            let sets_rgb = usb_0x02.len() >= 48 && (usb_0x02[2] & 0x04) != 0;
+            let rgb = if sets_rgb {
+                (usb_0x02[45], usb_0x02[46], usb_0x02[47])
+            } else {
+                (0, 0, 0)
+            };
+            let has_nonzero_rgb = sets_rgb && (rgb.0 | rgb.1 | rgb.2) != 0;
+            let releases = usb_0x02.len() > 2 && (usb_0x02[2] & 0x08) != 0;
+            let light_out =
+                usb_0x02.len() > 42 && (usb_0x02[39] & 0x02) != 0 && usb_0x02[42] == 0x02;
+            if has_nonzero_rgb {
+                g.last_game_lightbar = Some(rgb);
+                g.game_lightbar_active = true;
+            } else if sets_rgb {
+                if audio_live {
+                    g.last_game_lightbar = Some((0, 0, 0));
                     g.game_lightbar_active = true;
                 } else {
                     g.last_game_lightbar = None;
                     g.game_lightbar_active = false;
                 }
-            } else if (usb_0x02.len() > 2 && (usb_0x02[2] & 0x08) != 0)
-                || (usb_0x02.len() > 42 && (usb_0x02[39] & 0x02) != 0 && usb_0x02[42] == 0x02)
-            {
+            } else if releases || light_out {
                 g.last_game_lightbar = None;
                 g.game_lightbar_active = false;
             }
             if touches_audio_vol {
                 g.sent_audio_vol_mute = None;
+            }
+            if g.active.is_none() {
+                return;
             }
 
             if let Some((ref prev, prev_len, ts)) = g.last_usb_output {
@@ -2180,7 +2233,16 @@ impl BridgeManager {
                 .map(|g| g.settings.weak_bt_mode)
                 .unwrap_or(false);
 
-            let (usb_item, set_feat_item, vol_item, ctrl_item, spk_init, do_keepalive, test_lb) = {
+            let (
+                usb_item,
+                set_feat_item,
+                vol_item,
+                ctrl_item,
+                spk_init,
+                do_rearm_lb,
+                do_keepalive,
+                test_lb,
+            ) = {
                 let Ok(mut q) = lock.lock() else {
                     break;
                 };
@@ -2190,6 +2252,7 @@ impl BridgeManager {
                         || q.vol_sync.is_some()
                         || q.audio_ctrl.is_some()
                         || q.speaker_init
+                        || q.rearm_lightbar_unlock
                         || q.keepalive
                         || q.test_lightbar.is_some();
                     let usb_ready = match q.usb_0x02 {
@@ -2251,10 +2314,12 @@ impl BridgeManager {
                 let ctrl = q.audio_ctrl.take();
                 let si = q.speaker_init;
                 q.speaker_init = false;
+                let rearm_lb = q.rearm_lightbar_unlock;
+                q.rearm_lightbar_unlock = false;
                 let ka = q.keepalive;
                 q.keepalive = false;
                 let tlb = q.test_lightbar.take();
-                (usb, sf, vol, ctrl, si, ka, tlb)
+                (usb, sf, vol, ctrl, si, rearm_lb, ka, tlb)
             };
 
             if let Some((rep_id, data)) = set_feat_item {
@@ -2265,6 +2330,22 @@ impl BridgeManager {
             }
             if spk_init {
                 self.send_bt_speaker_init();
+            }
+            if do_rearm_lb {
+                let dev = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.active.as_ref().map(|a| Arc::clone(&a.dev)));
+                if let Some(dev) = dev {
+                    let _ = self.send_bt_on_dev(&dev, weak_bt, None, |proto, out| {
+                        let p = proto.build_bt_lightbar_unlock_0x31();
+                        out[..p.len()].copy_from_slice(&p);
+                        p.len()
+                    });
+                    thread::sleep(Duration::from_millis(35));
+                    self.apply_lightbar_on_dev(&dev);
+                }
             }
             if let Some((r, g_c, b, bright)) = test_lb {
                 let led_b = match bright {
@@ -2980,9 +3061,10 @@ impl BridgeManager {
     #[allow(dead_code)]
     fn apply_lightbar_on_dev(&self, dev: &WinHidDevice) {
         let (mode, idle_mode, bright, bat, game_active, cached_game_rgb, weak_bt) = {
-            let Ok(g) = self.shared.lock() else {
+            let Ok(mut g) = self.shared.lock() else {
                 return;
             };
+            g.last_usb_output = None;
             (
                 g.settings.lightbar_mode,
                 g.settings.idle_lightbar_mode,
@@ -3037,10 +3119,11 @@ impl BridgeManager {
     fn apply_current_lightbar_async(&self) {
         // Queue only needs non-blocking UI update when lightbar/brightness/idle state changes
         let Some((r, g, b, led_b)) = (|| {
-            let g = self.shared.lock().ok()?;
+            let mut g = self.shared.lock().ok()?;
             if g.active.is_none() {
                 return None;
             }
+            g.last_usb_output = None;
             let rgb = Self::resolve_active_lightbar_rgb(
                 g.settings.lightbar_mode,
                 g.settings.idle_lightbar_mode,
@@ -3082,7 +3165,12 @@ impl BridgeManager {
             return Err(msg.into());
         }
         const COLORS: [(u8, u8, u8, &str); 5] = [
-            (0, 110, 255, "PlayStation Blue"),
+            (
+                PLAYSTATION_BLUE_RGB.0,
+                PLAYSTATION_BLUE_RGB.1,
+                PLAYSTATION_BLUE_RGB.2,
+                "PlayStation Blue",
+            ),
             (255, 160, 0, "BB Amber"),
             (255, 25, 35, "Crimson"),
             (20, 230, 110, "Chiral Emerald"),
@@ -3093,7 +3181,11 @@ impl BridgeManager {
         let bright = self
             .shared
             .lock()
-            .map(|g| g.settings.led_brightness)
+            .ok()
+            .map(|mut st| {
+                st.last_usb_output = None;
+                st.settings.led_brightness
+            })
             .unwrap_or(0);
         let (lock, cvar) = &*self.out_tx_queue;
         if let Ok(mut q) = lock.lock() {
@@ -3424,5 +3516,54 @@ mod tests {
         assert_eq!(merged3[2] & 0x08, 0); // release_leds cleared!
         assert_eq!(merged3[45], 0x22);
         assert_eq!(merged3[63], 0xA5); // zero tail in short/empty packet did not clobber Edge byte 63
+
+        // Stale LightOut/LightOn must be cleared when fresh RGB arrives, and pure LightOut clears stale RGB
+        let mut q2 = PendingStateTx::new();
+        let mut lo_pkt = [0u8; 48];
+        lo_pkt[0] = 0x02;
+        lo_pkt[39] = 0x02; // AllowLightbarSetup
+        lo_pkt[42] = 0x02; // LightOut
+        q2.push_usb_0x02(&lo_pkt);
+        q2.push_usb_0x02(&new_rgb);
+        let m_after_rgb = q2.usb_0x02.unwrap();
+        assert_eq!(m_after_rgb[2] & 0x04, 0x04);
+        assert_eq!(m_after_rgb[39] & 0x02, 0);
+        assert_eq!(m_after_rgb[42], 0);
+        assert_eq!(m_after_rgb[45], 0x22);
+
+        q2.push_usb_0x02(&lo_pkt);
+        let m_after_lo = q2.usb_0x02.unwrap();
+        assert_eq!(m_after_lo[2] & 0x04, 0);
+        assert_eq!(m_after_lo[39] & 0x02, 0x02);
+        assert_eq!(m_after_lo[42], 0x02);
+    }
+
+    #[test]
+    fn test_lightbar_cached_while_disconnected_and_kept_across_bt_cleanup() {
+        let mgr = BridgeManager::new(BridgeSettings::default());
+        let mut game_pkt = [0u8; 48];
+        game_pkt[0] = 0x02;
+        game_pkt[2] = 0x04;
+        game_pkt[39] = 0x02; // co-set LightOut must not prevent caching non-zero RGB
+        game_pkt[42] = 0x02;
+        game_pkt[45] = 10;
+        game_pkt[46] = 200;
+        game_pkt[47] = 90;
+
+        // Even while BT is disconnected (active.is_none()), game RGB is cached for reconnect.
+        mgr.handle_usb_output_report(&game_pkt);
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.last_game_lightbar, Some((10, 200, 90)));
+            assert!(g.game_lightbar_active);
+        }
+
+        // Cleanup on BT disconnect keeps game lightbar intact while Virtual USB pad stays attached.
+        mgr.cleanup_bt_session(None);
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.last_game_lightbar, Some((10, 200, 90)));
+            assert!(g.game_lightbar_active);
+        }
     }
 }

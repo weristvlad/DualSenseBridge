@@ -1409,13 +1409,13 @@ mod imp {
         let lb_idx = match s.lightbar_mode {
             LightbarMode::GameNative => 0,
             LightbarMode::BatteryGradient => 1,
-            LightbarMode::StaticRgb(0, 140, 255) => 2,
+            LightbarMode::StaticRgb(0, 0, 255) | LightbarMode::StaticRgb(0, 140, 255) => 2,
             LightbarMode::StaticRgb(255, 165, 0) => 3,
             LightbarMode::StaticRgb(_, _, _) => 4,
         };
         set_combo_items(st.cmb_lightbar, &tr.lightbar_opts, lb_idx);
         let idle_lb_idx = match s.idle_lightbar_mode {
-            IdleLightbarMode::StaticRgb(0, 110, 255) => 0,
+            IdleLightbarMode::StaticRgb(0, 0, 255) | IdleLightbarMode::StaticRgb(0, 110, 255) => 0,
             IdleLightbarMode::BatteryCharge => 1,
             IdleLightbarMode::StaticRgb(255, 165, 0) => 2,
             IdleLightbarMode::StaticRgb(20, 220, 120) => 3,
@@ -2011,11 +2011,13 @@ mod imp {
         }
         s.lightbar_mode = match get_combo(st.cmb_lightbar) {
             1 => LightbarMode::BatteryGradient,
-            2 => LightbarMode::StaticRgb(0, 140, 255),
+            2 => LightbarMode::StaticRgb(0, 0, 255),
             3 => LightbarMode::StaticRgb(255, 165, 0),
             4 => match prev.lightbar_mode {
                 LightbarMode::StaticRgb(r, g, b)
-                    if (r, g, b) != (0, 140, 255) && (r, g, b) != (255, 165, 0) =>
+                    if (r, g, b) != (0, 0, 255)
+                        && (r, g, b) != (0, 140, 255)
+                        && (r, g, b) != (255, 165, 0) =>
                 {
                     LightbarMode::StaticRgb(r, g, b)
                 }
@@ -2029,7 +2031,8 @@ mod imp {
             3 => IdleLightbarMode::StaticRgb(20, 220, 120),
             4 => match prev.idle_lightbar_mode {
                 IdleLightbarMode::StaticRgb(r, g, b)
-                    if (r, g, b) != (0, 110, 255)
+                    if (r, g, b) != (0, 0, 255)
+                        && (r, g, b) != (0, 110, 255)
                         && (r, g, b) != (255, 165, 0)
                         && (r, g, b) != (20, 220, 120) =>
                 {
@@ -2037,7 +2040,7 @@ mod imp {
                 }
                 _ => IdleLightbarMode::StaticRgb(220, 230, 255),
             },
-            _ => IdleLightbarMode::StaticRgb(0, 110, 255),
+            _ => IdleLightbarMode::StaticRgb(0, 0, 255),
         };
         st.set_enabled(
             st.cmb_idle_lightbar,

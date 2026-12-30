@@ -11,6 +11,7 @@ pub use audio_pipe::{
     battery_gradient_rgb, bt_feature_to_usb_feature, bt_input_0x31_to_usb_0x01,
     patch_usb_output_0x02, patch_usb_output_0x02_ext, shape_haptic_sample, BridgeAudioOptions,
     BridgeAudioPipeline, BtProtocolState, IdleLightbarMode, LightbarMode, OpusEncodeCallback,
+    PLAYSTATION_BLUE_RGB,
 };
 pub use descriptors::{
     configuration_descriptor, device_descriptor, hid_report_descriptor, string_descriptor,
@@ -577,7 +578,11 @@ mod tests {
     fn test_v025_idle_lightbar_fallback_in_game_native() {
         let mut opts = BridgeAudioOptions::default();
         opts.lightbar_mode = LightbarMode::GameNative;
-        opts.idle_lightbar_mode = IdleLightbarMode::StaticRgb(0, 110, 255);
+        opts.idle_lightbar_mode = IdleLightbarMode::StaticRgb(
+            PLAYSTATION_BLUE_RGB.0,
+            PLAYSTATION_BLUE_RGB.1,
+            PLAYSTATION_BLUE_RGB.2,
+        );
 
         // 1. release_leds (0x08) in GameNative substitutes idle color instead of going dark
         let mut release_pkt = [0u8; 64];
@@ -596,7 +601,7 @@ mod tests {
         );
         assert_eq!(out_rel[2] & 0x08, 0);
         assert_eq!(out_rel[2] & 0x04, 0x04);
-        assert_eq!((out_rel[45], out_rel[46], out_rel[47]), (0, 110, 255));
+        assert_eq!((out_rel[45], out_rel[46], out_rel[47]), PLAYSTATION_BLUE_RGB);
 
         // 2. LightOut (0x02) + Player LED 0 keeps controller visibly lit with BatteryCharge
         opts.idle_lightbar_mode = IdleLightbarMode::BatteryCharge;
@@ -617,6 +622,7 @@ mod tests {
             false,
         );
         assert_eq!(out_lo[39] & 0x02, 0);
+        assert_eq!(out_lo[42], 0);
         assert_eq!((out_lo[45], out_lo[46], out_lo[47]), (255, 30, 30)); // Red (<25%)
         assert_eq!(out_lo[44], 0x04); // Player 1 center LED
 
@@ -669,5 +675,113 @@ mod tests {
             false,
         );
         assert_eq!((out_rgb[45], out_rgb[46], out_rgb[47]), (255, 120, 10));
+
+        // 4. GameNative with co-set LightOut (0x02) + non-zero RGB keeps game RGB & clears setup flag
+        let mut rgb_with_light_out = game_rgb;
+        rgb_with_light_out[39] = 0x02;
+        rgb_with_light_out[42] = 0x02;
+        let out_rgb_lo = patch_usb_output_0x02_ext(
+            &rgb_with_light_out,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_rgb_lo[45], out_rgb_lo[46], out_rgb_lo[47]), (255, 120, 10));
+        assert_eq!(out_rgb_lo[39] & 0x02, 0);
+        assert_eq!(out_rgb_lo[42], 0);
+
+        // 5. GameNative with LightOn (0x01) + non-zero RGB (and alone) clears setup flag & keeps RGB
+        let mut rgb_with_light_on = game_rgb;
+        rgb_with_light_on[39] = 0x02;
+        rgb_with_light_on[42] = 0x01;
+        let out_rgb_lon = patch_usb_output_0x02_ext(
+            &rgb_with_light_on,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_rgb_lon[45], out_rgb_lon[46], out_rgb_lon[47]), (255, 120, 10));
+        assert_eq!(out_rgb_lon[39] & 0x02, 0);
+        assert_eq!(out_rgb_lon[42], 0);
+
+        let mut light_on_only = [0u8; 64];
+        light_on_only[0] = 0x02;
+        light_on_only[39] = 0x02;
+        light_on_only[42] = 0x01;
+        let out_lon_only = patch_usb_output_0x02_ext(
+            &light_on_only,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(out_lon_only[39] & 0x02, 0);
+        assert_eq!(out_lon_only[42], 0);
+
+        // 6. GameNative with co-set release_leds (0x08) + non-zero RGB preserves RGB and clears 0x08
+        let mut rgb_with_rel = game_rgb;
+        rgb_with_rel[2] |= 0x08;
+        let out_rgb_rel = patch_usb_output_0x02_ext(
+            &rgb_with_rel,
+            &opts,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((out_rgb_rel[45], out_rgb_rel[46], out_rgb_rel[47]), (255, 120, 10));
+        assert_eq!(out_rgb_rel[2] & 0x08, 0);
+
+        // 7. StaticRgb and BatteryGradient clear LightOut (0x02) as well as LightOn (0x01)
+        let mut opts_static = opts;
+        opts_static.lightbar_mode = LightbarMode::StaticRgb(10, 20, 255);
+        let out_static_lo = patch_usb_output_0x02_ext(
+            &light_out_pkt,
+            &opts_static,
+            85,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(out_static_lo[39] & 0x02, 0);
+        assert_eq!(out_static_lo[42], 0);
+        assert_eq!((out_static_lo[45], out_static_lo[46], out_static_lo[47]), (10, 20, 255));
+
+        let mut opts_bat = opts;
+        opts_bat.lightbar_mode = LightbarMode::BatteryGradient;
+        let out_bat_lo = patch_usb_output_0x02_ext(
+            &light_out_pkt,
+            &opts_bat,
+            15,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(out_bat_lo[39] & 0x02, 0);
+        assert_eq!(out_bat_lo[42], 0);
+        assert_eq!((out_bat_lo[45], out_bat_lo[46], out_bat_lo[47]), (255, 30, 30));
     }
 }

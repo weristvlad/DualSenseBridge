@@ -691,6 +691,89 @@ impl PendingStateTx {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GameAudioState {
+    speaker_volume: Option<u8>,   // c[5] clamped 0..=0x64
+    headphone_volume: Option<u8>, // c[4] clamped 0..=0x7F
+    output_path: Option<u8>,      // (c[7] >> 4) & 0x03 (0=HP stereo, 1=HP mono, 2=HP+Spk, 3=Spk only)
+    speaker_muted: bool,          // c[9] & 0x20
+    headphone_muted: bool,        // c[9] & 0x40
+    audio_off: bool,              // c[9] & 0x08
+}
+
+impl GameAudioState {
+    fn apply_usb_0x02(&mut self, usb_0x02: &[u8]) -> bool {
+        if usb_0x02.len() < 3 {
+            return false;
+        }
+        let f0 = usb_0x02[1];
+        let f1 = usb_0x02[2];
+        let mut touched = false;
+        if (f0 & 0x10) != 0 && usb_0x02.len() > 5 {
+            self.headphone_volume = Some(usb_0x02[5].min(0x7F));
+            touched = true;
+        }
+        if (f0 & 0x20) != 0 && usb_0x02.len() > 6 {
+            self.speaker_volume = Some(usb_0x02[6].min(0x64));
+            touched = true;
+        }
+        if (f0 & 0x80) != 0 && usb_0x02.len() > 8 {
+            self.output_path = Some((usb_0x02[8] >> 4) & 0x03);
+            touched = true;
+        }
+        if (f1 & 0x02) != 0 && usb_0x02.len() > 10 {
+            let ps = usb_0x02[10];
+            self.audio_off = (ps & 0x08) != 0;
+            self.speaker_muted = (ps & 0x20) != 0;
+            self.headphone_muted = (ps & 0x40) != 0;
+            touched = true;
+        }
+        touched
+    }
+
+    #[inline]
+    fn mutes_internal_speaker(&self) -> bool {
+        self.audio_off
+            || self.speaker_muted
+            || self.speaker_volume == Some(0)
+            || matches!(self.output_path, Some(0 | 1))
+    }
+
+    #[inline]
+    fn mutes_headphones(&self) -> bool {
+        self.audio_off
+            || self.headphone_muted
+            || self.headphone_volume == Some(0)
+            || self.output_path == Some(3)
+    }
+
+    #[inline]
+    fn effective_speaker_reg(&self, host_vol_0_100: u8) -> u8 {
+        let hv = host_vol_0_100.min(100) as u16;
+        if hv == 0 || self.mutes_internal_speaker() {
+            return 0;
+        }
+        if let Some(gv) = self.speaker_volume {
+            ((gv.min(0x64) as u16 * hv) / 100) as u8
+        } else {
+            (61 + ((hv * 39) / 100)) as u8
+        }
+    }
+
+    #[inline]
+    fn effective_headphone_reg(&self, host_vol_0_100: u8) -> u8 {
+        let hv = host_vol_0_100.min(100) as u16;
+        if hv == 0 || self.mutes_headphones() {
+            return 0;
+        }
+        if let Some(gv) = self.headphone_volume {
+            ((gv.min(0x7F) as u16 * hv) / 100) as u8
+        } else {
+            ((hv * 127) / 100) as u8
+        }
+    }
+}
+
 struct ActiveLink {
     dev: Arc<WinHidDevice>,
     bt_mac_u64: u64,
@@ -706,7 +789,8 @@ struct SharedState {
     last_usb_output: Option<([u8; 64], usize, Instant)>,
     trigger_state_dirty: bool,
     bt_audio_tx_active: bool,
-    sent_audio_vol_mute: Option<(u8, bool, bool, bool, bool)>,
+    game_audio: GameAudioState,
+    sent_audio_vol_mute: Option<(u8, u8, bool, bool, bool, bool, bool)>,
     battery_percent: u8,
     last_battery_lightbar_tier: Option<u8>,
     charging: bool,
@@ -741,6 +825,9 @@ pub struct BridgeManager {
     bt_connected_flag: Arc<AtomicBool>,
     bridge_enabled_flag: Arc<AtomicBool>,
     speaker_enabled_flag: Arc<AtomicBool>,
+    bt_opus_allowed_flag: Arc<AtomicBool>,
+    host_vol_pct: Arc<AtomicU8>,
+    host_muted_flag: Arc<AtomicBool>,
     mute_silent_flag: Arc<AtomicBool>,
     audio_stream_live_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedState>>,
@@ -812,6 +899,7 @@ impl BridgeManager {
             last_usb_output: None,
             trigger_state_dirty: true,
             bt_audio_tx_active: false,
+            game_audio: GameAudioState::default(),
             sent_audio_vol_mute: None,
             battery_percent: 80,
             last_battery_lightbar_tier: None,
@@ -847,6 +935,9 @@ impl BridgeManager {
             bt_connected_flag: Arc::new(AtomicBool::new(false)),
             bridge_enabled_flag: Arc::new(AtomicBool::new(bridge_en)),
             speaker_enabled_flag: Arc::new(AtomicBool::new(spk_en)),
+            bt_opus_allowed_flag: Arc::new(AtomicBool::new(spk_en)),
+            host_vol_pct: Arc::new(AtomicU8::new(100)),
+            host_muted_flag: Arc::new(AtomicBool::new(false)),
             mute_silent_flag: Arc::new(AtomicBool::new(mute_sil)),
             audio_stream_live_flag: Arc::new(AtomicBool::new(false)),
             shared,
@@ -931,6 +1022,37 @@ impl BridgeManager {
             .unwrap_or_default()
     }
 
+    #[inline]
+    fn compute_opus_allowed(
+        speaker_enabled: bool,
+        host_vol: u8,
+        host_muted: bool,
+        hp_plugged: bool,
+        game_audio: GameAudioState,
+    ) -> bool {
+        if !speaker_enabled || host_muted || host_vol == 0 {
+            return false;
+        }
+        if hp_plugged {
+            !game_audio.mutes_headphones()
+        } else {
+            !game_audio.mutes_internal_speaker()
+        }
+    }
+
+    #[inline]
+    fn refresh_opus_allowed_from_state(&self, g: &SharedState) -> bool {
+        let allowed = Self::compute_opus_allowed(
+            g.settings.speaker_enabled,
+            self.host_vol_pct.load(Ordering::Relaxed),
+            self.host_muted_flag.load(Ordering::Relaxed),
+            g.headphones_plugged,
+            g.game_audio,
+        );
+        self.bt_opus_allowed_flag.store(allowed, Ordering::Relaxed);
+        allowed
+    }
+
     #[allow(dead_code)]
     pub fn update_settings(&self, new_settings: BridgeSettings) {
         self.audio_pipe
@@ -942,6 +1064,7 @@ impl BridgeManager {
         self.mute_silent_flag
             .store(new_settings.mute_amp_when_silent, Ordering::Relaxed);
         if !new_settings.speaker_enabled {
+            self.bt_opus_allowed_flag.store(false, Ordering::Relaxed);
             self.audio_pipe.clear_speaker();
         }
 
@@ -949,6 +1072,7 @@ impl BridgeManager {
         let mut mute_or_spk_changed = false;
         let mut lightbar_changed = false;
         let mut cancel_active = false;
+        let mut clear_spk = false;
 
         if let Ok(mut g) = self.shared.lock() {
             if g.settings.mic_duplex_enabled != new_settings.mic_duplex_enabled {
@@ -981,6 +1105,12 @@ impl BridgeManager {
             g.sent_audio_vol_mute = None;
             g.last_usb_output = None;
             g.trigger_state_dirty = true;
+            if !self.refresh_opus_allowed_from_state(&g) {
+                clear_spk = true;
+            }
+        }
+        if clear_spk {
+            self.audio_pipe.clear_speaker();
         }
 
         if cancel_active {
@@ -1171,7 +1301,7 @@ impl BridgeManager {
             audio_streaming,
             haptics_active,
             haptics_peak_pct,
-            speaker_active: speaker_active && g.settings.speaker_enabled,
+            speaker_active: speaker_active && self.bt_opus_allowed_flag.load(Ordering::Relaxed),
             headphones_plugged: g.headphones_plugged,
             hidhide_cloaked: g.hidhide_cloaked,
             hidhide_error: g.hidhide_error.clone(),
@@ -1459,13 +1589,24 @@ impl BridgeManager {
                     return;
                 }
                 // Fast lock-free-friendly ingestion on urb_loop; Opus encoding runs on streamer thread!
-                let spk_en = mgr_audio.speaker_enabled_flag.load(Ordering::Relaxed);
-                mgr_audio.audio_pipe.push_usb_4ch_pcm_fast(pcm, spk_en);
+                let opus_en = mgr_audio.bt_opus_allowed_flag.load(Ordering::Relaxed);
+                mgr_audio.audio_pipe.push_usb_4ch_pcm_fast(pcm, opus_en);
             }),
             mic_in_2ch: Box::new(move |out_buf| {
                 mgr_mic.audio_pipe.read_usb_mic_2ch_pcm(out_buf);
             }),
             volume_changed: Box::new(move |vol, muted| {
+                mgr_vol.host_vol_pct.store(vol, Ordering::Relaxed);
+                mgr_vol.host_muted_flag.store(muted, Ordering::Relaxed);
+                let allowed = mgr_vol
+                    .shared
+                    .lock()
+                    .ok()
+                    .map(|g| mgr_vol.refresh_opus_allowed_from_state(&g))
+                    .unwrap_or(false);
+                if !allowed {
+                    mgr_vol.audio_pipe.clear_speaker();
+                }
                 mgr_vol.queue_speaker_volume_sync(vol, muted);
             }),
             interface_changed: Box::new(move |itf, alt| {
@@ -1476,6 +1617,9 @@ impl BridgeManager {
                     if alt == 0 {
                         mgr_itf.audio_pipe.clear();
                         let reset_idle = if let Ok(mut g) = mgr_itf.shared.lock() {
+                            g.game_audio = GameAudioState::default();
+                            g.sent_audio_vol_mute = None;
+                            mgr_itf.refresh_opus_allowed_from_state(&g);
                             if g.last_game_lightbar == Some((0, 0, 0)) {
                                 g.game_lightbar_active = false;
                                 g.last_game_lightbar = None;
@@ -1532,10 +1676,15 @@ impl BridgeManager {
                     mgr_att
                         .audio_stream_live_flag
                         .store(false, Ordering::Relaxed);
+                    mgr_att.host_vol_pct.store(100, Ordering::Relaxed);
+                    mgr_att.host_muted_flag.store(false, Ordering::Relaxed);
                 }
                 let need_idle_lb = if let Ok(mut g) = mgr_att.shared.lock() {
                     g.virtual_attached = attached;
                     if !attached {
+                        g.game_audio = GameAudioState::default();
+                        g.sent_audio_vol_mute = None;
+                        mgr_att.refresh_opus_allowed_from_state(&g);
                         g.game_lightbar_active = false;
                         g.last_game_lightbar = None;
                         g.last_battery_lightbar_tier = None;
@@ -1856,6 +2005,7 @@ impl BridgeManager {
             g.active = None;
             g.bt_audio_tx_active = false;
             g.headphones_plugged = false;
+            self.refresh_opus_allowed_from_state(&g);
             g.hidhide_cloaked = false;
             g.last_input = DualSenseInput::default();
             // Keep `last_game_lightbar` / `game_lightbar_active` intact while the Virtual USB pad
@@ -1889,6 +2039,7 @@ impl BridgeManager {
         let mut check_silent_mute = false;
         let mut refresh_lightbar = false;
         let mut rearm_lightbar_unlock = false;
+        let mut clear_spk = false;
 
         if let Ok(mut g) = self.shared.lock() {
             g.telemetry.record_input(now);
@@ -1907,7 +2058,14 @@ impl BridgeManager {
             }
             g.battery_percent = pct;
             g.charging = charging;
+            let prev_hp = g.headphones_plugged;
             g.headphones_plugged = hp;
+            if hp != prev_hp {
+                if !self.refresh_opus_allowed_from_state(&g) {
+                    clear_spk = true;
+                }
+                check_silent_mute = true;
+            }
             let bat_tier = if pct < 25 {
                 0u8
             } else if pct < 60 {
@@ -1980,6 +2138,9 @@ impl BridgeManager {
             }
         }
 
+        if clear_spk {
+            self.audio_pipe.clear_speaker();
+        }
         if rearm_lightbar_unlock {
             let (lock, cvar) = &*self.out_tx_queue;
             if let Ok(mut q) = lock.lock() {
@@ -2121,15 +2282,17 @@ impl BridgeManager {
         self.output_reports.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let touches_triggers = usb_0x02.len() > 1 && (usb_0x02[1] & 0x0C) != 0;
-        let touches_audio_vol = usb_0x02.len() > 2
-            && ((usb_0x02[1] & 0x30) != 0 || (usb_0x02[2] & 0x02) != 0);
+
+        let mut clear_spk = false;
+        let mut sync_vol_now = false;
+        let mut should_queue_usb = false;
 
         {
             let Ok(mut g) = self.shared.lock() else {
                 return;
             };
-            // Always cache game trigger/lightbar state even while BT is disconnected so
-            // hot-switching USB cable <-> BT without restarting a game restores its color immediately!
+            // Always cache game trigger/lightbar/audio state even while BT is disconnected so
+            // hot-switching USB cable <-> BT without restarting a game restores state immediately!
             if usb_0x02.len() > 22 {
                 if (usb_0x02[1] & 0x04) != 0 {
                     g.last_game_r2_mode = usb_0x02[11];
@@ -2167,39 +2330,69 @@ impl BridgeManager {
                 g.last_game_lightbar = None;
                 g.game_lightbar_active = false;
             }
-            if touches_audio_vol {
+            let prev_mutes_spk = g.game_audio.mutes_internal_speaker();
+            let prev_mutes_hp = g.game_audio.mutes_headphones();
+            let prev_opus_allowed = self.bt_opus_allowed_flag.load(Ordering::Relaxed);
+            let audio_touched = g.game_audio.apply_usb_0x02(usb_0x02);
+            if audio_touched {
                 g.sent_audio_vol_mute = None;
-            }
-            if g.active.is_none() {
-                return;
-            }
-
-            if let Some((ref prev, prev_len, ts)) = g.last_usb_output {
-                let elapsed = now.duration_since(ts);
-                if &prev[..prev_len] == usb_0x02 {
-                    if touches_triggers {
-                        if !g.trigger_state_dirty && elapsed < Duration::from_millis(35) {
-                            return;
-                        }
-                    } else if elapsed < Duration::from_millis(250) {
-                        return;
-                    }
+                let new_opus_allowed = self.refresh_opus_allowed_from_state(&g);
+                if !new_opus_allowed && (prev_opus_allowed || g.active.is_some()) {
+                    clear_spk = true;
+                }
+                let new_mutes_spk = g.game_audio.mutes_internal_speaker();
+                let new_mutes_hp = g.game_audio.mutes_headphones();
+                if g.active.is_some()
+                    && (new_mutes_spk != prev_mutes_spk
+                        || new_mutes_hp != prev_mutes_hp
+                        || new_opus_allowed != prev_opus_allowed)
+                {
+                    sync_vol_now = true;
                 }
             }
-            let copy_len = usb_0x02.len().min(64);
-            let mut arr = [0u8; 64];
-            arr[..copy_len].copy_from_slice(&usb_0x02[..copy_len]);
-            g.last_usb_output = Some((arr, copy_len, now));
-            if touches_triggers {
-                g.trigger_state_dirty = false;
+            if g.active.is_some() {
+                let mut skip_dup = false;
+                if let Some((ref prev, prev_len, ts)) = g.last_usb_output {
+                    let elapsed = now.duration_since(ts);
+                    if &prev[..prev_len] == usb_0x02 {
+                        if touches_triggers {
+                            if !g.trigger_state_dirty && elapsed < Duration::from_millis(35) {
+                                skip_dup = true;
+                            }
+                        } else if elapsed < Duration::from_millis(250) {
+                            skip_dup = true;
+                        }
+                    }
+                }
+                if !skip_dup {
+                    let copy_len = usb_0x02.len().min(64);
+                    let mut arr = [0u8; 64];
+                    arr[..copy_len].copy_from_slice(&usb_0x02[..copy_len]);
+                    g.last_usb_output = Some((arr, copy_len, now));
+                    if touches_triggers {
+                        g.trigger_state_dirty = false;
+                    }
+                    should_queue_usb = true;
+                }
             }
         }
 
-        // Always coalesce into PendingStateTx so Weak BT never drops a final rumble-OFF or LED color!
-        let (lock, cvar) = &*self.out_tx_queue;
-        if let Ok(mut q) = lock.lock() {
-            q.push_usb_0x02(usb_0x02);
-            cvar.notify_one();
+        if clear_spk {
+            self.audio_pipe.clear_speaker();
+        }
+        if sync_vol_now {
+            self.queue_speaker_volume_sync(
+                self.host_vol_pct.load(Ordering::Relaxed),
+                self.host_muted_flag.load(Ordering::Relaxed),
+            );
+        }
+        if should_queue_usb {
+            // Always coalesce into PendingStateTx so Weak BT never drops a final rumble-OFF or LED color!
+            let (lock, cvar) = &*self.out_tx_queue;
+            if let Ok(mut q) = lock.lock() {
+                q.push_usb_0x02(usb_0x02);
+                cvar.notify_one();
+            }
         }
     }
 
@@ -2259,7 +2452,7 @@ impl BridgeManager {
                         Some(ref buf) => {
                             let touches_trig = q.usb_0x02_touches_triggers;
                             let touches_vol = q.usb_0x02_len > 2
-                                && ((buf[1] & 0x30) != 0 || (buf[2] & 0x02) != 0);
+                                && ((buf[1] & 0xB0) != 0 || (buf[2] & 0x82) != 0);
                             if !weak_bt || touches_trig || touches_vol {
                                 true
                             } else {
@@ -2291,7 +2484,7 @@ impl BridgeManager {
                     Some(ref buf) => {
                         let touches_trig = q.usb_0x02_touches_triggers;
                         let touches_vol = q.usb_0x02_len > 2
-                            && ((buf[1] & 0x30) != 0 || (buf[2] & 0x02) != 0);
+                            && ((buf[1] & 0xB0) != 0 || (buf[2] & 0x82) != 0);
                         !weak_bt
                             || touches_trig
                             || touches_vol
@@ -2370,7 +2563,7 @@ impl BridgeManager {
             }
             // Drain usb_0x02 FIRST so trigger/LED updates aren't delayed behind volume syncs!
             if let Some((usb_buf, len, touches_trig)) = usb_item {
-                let (opts, bat, hp_plugged, mic_muted_hw) = {
+                let (opts, bat, hp_plugged, mic_muted_hw, game_audio) = {
                     let Ok(g) = self.shared.lock() else {
                         continue;
                     };
@@ -2382,6 +2575,7 @@ impl BridgeManager {
                         g.battery_percent,
                         g.headphones_plugged,
                         g.last_input.mic_muted_hw,
+                        g.game_audio,
                     )
                 };
                 let (audio_streaming, host_vol, host_muted) = self
@@ -2402,8 +2596,12 @@ impl BridgeManager {
                 let force_mute_speaker = !opts.speaker_enabled
                     || host_muted
                     || host_vol == 0
+                    || game_audio.mutes_internal_speaker()
                     || (opts.mute_amp_when_silent && !spk_active);
-                let mute_headphones = host_muted || host_vol == 0 || (!opts.speaker_enabled && !hp_plugged);
+                let mute_headphones = host_muted
+                    || host_vol == 0
+                    || game_audio.mutes_headphones()
+                    || (!opts.speaker_enabled && !hp_plugged);
                 let slice = &usb_buf[..len.min(64)];
                 let res = self.send_bt_fixed(weak_bt, |proto, out| {
                     let p = proto.build_bt_0x31_from_usb_guarded(
@@ -2515,40 +2713,66 @@ impl BridgeManager {
             return;
         }
         let spk_active = self.audio_pipe.is_speaker_active(Duration::from_millis(450));
-        let (vol, mute_spk, mic_muted, mute_hp, include_vol, weak_bt) = {
+        let (eff_spk_reg, eff_hp_reg, mute_spk, mic_muted, mute_hp, audio_off, include_vol, weak_bt) = {
             let Ok(mut g) = self.shared.lock() else {
                 return;
             };
             if dev.is_none() && g.active.is_none() {
                 return;
             }
+            let hp = g.headphones_plugged;
+            let eff_spk_reg = if g.settings.speaker_enabled {
+                g.game_audio.effective_speaker_reg(vol)
+            } else {
+                0
+            };
+            let eff_hp_reg = if g.settings.speaker_enabled || hp {
+                g.game_audio.effective_headphone_reg(vol)
+            } else {
+                0
+            };
             let mute_spk = host_muted
                 || vol == 0
                 || !g.settings.speaker_enabled
+                || g.game_audio.mutes_internal_speaker()
                 || (g.settings.mute_amp_when_silent && !spk_active);
-            let hp = g.headphones_plugged;
-            let mute_hp = host_muted || vol == 0 || (!g.settings.speaker_enabled && !hp);
+            let mute_hp = host_muted
+                || vol == 0
+                || g.game_audio.mutes_headphones()
+                || (!g.settings.speaker_enabled && !hp);
+            let audio_off = g.game_audio.audio_off;
             let mic_muted = g.last_input.mic_muted_hw;
+            let key = (eff_spk_reg, eff_hp_reg, mute_spk, mic_muted, mute_hp, audio_off, hp);
             let prev = g.sent_audio_vol_mute;
-            if prev == Some((vol, mute_spk, mic_muted, mute_hp, hp)) {
+            if prev == Some(key) {
                 return;
             }
             let include_vol = match prev {
                 None => true,
-                Some((prev_vol, _, _, _, prev_hp)) => prev_vol != vol || prev_hp != hp,
+                Some((ps, ph, _, _, _, _, php)) => ps != eff_spk_reg || ph != eff_hp_reg || php != hp,
             };
-            g.sent_audio_vol_mute = Some((vol, mute_spk, mic_muted, mute_hp, hp));
+            g.sent_audio_vol_mute = Some(key);
             (
-                vol,
+                eff_spk_reg,
+                eff_hp_reg,
                 mute_spk,
                 mic_muted,
                 mute_hp,
+                audio_off,
                 include_vol,
                 g.settings.weak_bt_mode,
             )
         };
         let build = |proto: &mut BtProtocolState, out: &mut [u8; 547]| {
-            let p = proto.build_bt_volume_0x31_full(vol, mute_spk, mic_muted, mute_hp, include_vol);
+            let p = proto.build_bt_volume_regs_0x31(
+                eff_spk_reg,
+                eff_hp_reg,
+                mute_spk,
+                mic_muted,
+                mute_hp,
+                audio_off,
+                include_vol,
+            );
             out[..p.len()].copy_from_slice(&p);
             p.len()
         };
@@ -2583,7 +2807,7 @@ impl BridgeManager {
         let mut was_spk_busy = false;
 
         while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
-            let (active_dev, opts, weak_bt, hp_plugged, bat_pct, mic_muted_hw) = {
+            let (active_dev, opts, weak_bt, hp_plugged, bat_pct, mic_muted_hw, game_audio) = {
                 let Ok(g) = self.shared.lock() else {
                     break;
                 };
@@ -2594,6 +2818,7 @@ impl BridgeManager {
                     g.headphones_plugged,
                     g.battery_percent,
                     g.last_input.mic_muted_hw,
+                    g.game_audio,
                 )
             };
 
@@ -2614,7 +2839,18 @@ impl BridgeManager {
 
             let test_busy = self.test_audio_busy.load(Ordering::Relaxed);
             let stream_live = vds.is_audio_streaming() || test_busy;
-            let spk_allowed = opts.speaker_enabled || test_busy;
+            let (host_vol, host_muted) = vds.speaker_volume_and_mute();
+            let spk_allowed = test_busy
+                || Self::compute_opus_allowed(
+                    opts.speaker_enabled,
+                    host_vol,
+                    host_muted,
+                    hp_plugged,
+                    game_audio,
+                );
+            if !spk_allowed && (was_spk_busy || self.audio_pipe.opus_frames_ready() > 0) {
+                self.audio_pipe.clear_speaker();
+            }
             let mute_silent = opts.mute_amp_when_silent && !test_busy;
 
             // Low-CPU idle wait when not actively streaming or warming coils
@@ -2701,12 +2937,9 @@ impl BridgeManager {
                 self.audio_pipe.speaker_snapshot();
             opus_has &= spk_allowed;
 
-            // Choose frame count BEFORE popping haptics so double_mode starts cleanly on 1x `0x36` when
-            // 1 primed or 2 initial Opus frames are ready (avoiding 4-frame startup overshoot)
-            let desired_frames = if double_mode
-                && !(opus_has
-                    && ((opus_primed && opus_ready == 1) || (!opus_primed && opus_ready == 2)))
-            {
+            // Choose frame count BEFORE popping haptics so double_mode keeps a 1-frame Opus jitter
+            // cushion instead of oscillating down to 0 frames and emitting 21.33 ms 0x32 audio holes.
+            let desired_frames = if double_mode && !(opus_has && opus_primed && opus_ready == 1) {
                 2
             } else {
                 1
@@ -2903,9 +3136,12 @@ impl BridgeManager {
                     let force_mute_speaker = !opts.speaker_enabled
                         || host_muted
                         || host_vol == 0
+                        || game_audio.mutes_internal_speaker()
                         || (opts.mute_amp_when_silent && !spk_busy);
-                    let mute_hp =
-                        host_muted || host_vol == 0 || (!opts.speaker_enabled && !hp_plugged);
+                    let mute_hp = host_muted
+                        || host_vol == 0
+                        || game_audio.mutes_headphones()
+                        || (!opts.speaker_enabled && !hp_plugged);
                     self.send_bt_on_dev(&dev, weak_bt, Some(&wait_timer), |proto, out| {
                         let p = proto.build_bt_0x36_embedded_usb_state_full(
                             &usb_buf[..ulen.min(64)],
@@ -3298,7 +3534,10 @@ impl BridgeManager {
                         p.len()
                     });
                     if let Ok(mut g) = mgr.shared.lock() {
-                        g.sent_audio_vol_mute = Some((78, false, mic_muted, false, hp));
+                        let test_spk_reg = (61 + ((78u16 * 39) / 100)) as u8;
+                        let test_hp_reg = ((78u16 * 127) / 100) as u8;
+                        g.sent_audio_vol_mute =
+                            Some((test_spk_reg, test_hp_reg, false, mic_muted, false, false, hp));
                     }
                 }
 
@@ -3565,5 +3804,126 @@ mod tests {
             assert_eq!(g.last_game_lightbar, Some((10, 200, 90)));
             assert!(g.game_lightbar_active);
         }
+    }
+
+    #[test]
+    fn test_game_audio_state_tracks_volume_mute_and_output_path() {
+        let mgr = BridgeManager::new(BridgeSettings::default());
+        assert!(mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+
+        // 1. AllowSpeakerVolume with c[5] = 0 mutes internal speaker and disables BT Opus
+        let mut vol_zero = [0u8; 48];
+        vol_zero[0] = 0x02;
+        vol_zero[1] = 0x20; // AllowSpeakerVolume
+        vol_zero[6] = 0x00; // c[5] = 0
+        mgr.handle_usb_output_report(&vol_zero);
+        assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.game_audio.speaker_volume, Some(0));
+            assert!(g.game_audio.mutes_internal_speaker());
+            assert_eq!(g.game_audio.effective_speaker_reg(100), 0);
+        }
+
+        // 2. AllowSpeakerVolume with low volume (0x42) preserves exact 0x42 at host_vol=100
+        //    and scales proportionally at host_vol < 100
+        let mut vol_low = [0u8; 48];
+        vol_low[0] = 0x02;
+        vol_low[1] = 0x20;
+        vol_low[6] = 0x42;
+        mgr.handle_usb_output_report(&vol_low);
+        assert!(mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.game_audio.effective_speaker_reg(100), 0x42);
+            assert_eq!(g.game_audio.effective_speaker_reg(50), 0x21);
+            assert_eq!(g.game_audio.effective_speaker_reg(0), 0);
+        }
+
+        // 3. AllowAudioMute with SpeakerMute (0x20) mutes internal speaker and disables BT Opus
+        let mut spk_mute = [0u8; 48];
+        spk_mute[0] = 0x02;
+        spk_mute[2] = 0x02; // AllowAudioMute
+        spk_mute[10] = 0x20; // SpeakerMute
+        mgr.handle_usb_output_report(&spk_mute);
+        assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert!(g.game_audio.speaker_muted);
+            assert!(g.game_audio.mutes_internal_speaker());
+            assert_eq!(g.game_audio.effective_speaker_reg(100), 0);
+        }
+
+        // Clear SpeakerMute, then test AudioOff (0x08)
+        let mut audio_off = [0u8; 48];
+        audio_off[0] = 0x02;
+        audio_off[2] = 0x02;
+        audio_off[10] = 0x08; // AudioOff
+        mgr.handle_usb_output_report(&audio_off);
+        assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert!(g.game_audio.audio_off);
+            assert!(g.game_audio.mutes_internal_speaker());
+            assert!(g.game_audio.mutes_headphones());
+        }
+
+        // Clear PowerSaveControl mutes
+        let mut unmute = [0u8; 48];
+        unmute[0] = 0x02;
+        unmute[2] = 0x02;
+        unmute[10] = 0x00;
+        mgr.handle_usb_output_report(&unmute);
+        assert!(mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+
+        // 4. AllowAudioControl with output_path = 0 or 1 mutes internal speaker when !hp_plugged;
+        //    output_path = 3 (SpeakerOnly) re-enables internal speaker cleanly
+        for hp_path in [0u8, 1u8] {
+            let mut ac = [0u8; 48];
+            ac[0] = 0x02;
+            ac[1] = 0x80; // AllowAudioControl
+            ac[8] = hp_path << 4;
+            mgr.handle_usb_output_report(&ac);
+            assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.game_audio.output_path, Some(hp_path));
+            assert!(g.game_audio.mutes_internal_speaker());
+        }
+        let mut ac_spk = [0u8; 48];
+        ac_spk[0] = 0x02;
+        ac_spk[1] = 0x80;
+        ac_spk[8] = 3u8 << 4; // SpeakerOnly
+        mgr.handle_usb_output_report(&ac_spk);
+        assert!(mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.game_audio.output_path, Some(3));
+            assert!(!g.game_audio.mutes_internal_speaker());
+            assert!(g.game_audio.mutes_headphones());
+        }
+
+        // 5. Turning volume to 0 and back up to 0x55 cleanly mutes & unmutes BT Opus
+        mgr.handle_usb_output_report(&vol_zero);
+        assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        let mut vol_up = [0u8; 48];
+        vol_up[0] = 0x02;
+        vol_up[1] = 0x20;
+        vol_up[6] = 0x55;
+        mgr.handle_usb_output_report(&vol_up);
+        assert!(mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
+        assert_eq!(
+            mgr.shared.lock().unwrap().game_audio.effective_speaker_reg(100),
+            0x55
+        );
+
+        // 6. cleanup_bt_session preserves game_audio across BT reconnect while USB stays attached
+        mgr.handle_usb_output_report(&vol_zero);
+        mgr.cleanup_bt_session(None);
+        {
+            let g = mgr.shared.lock().unwrap();
+            assert_eq!(g.game_audio.speaker_volume, Some(0));
+            assert!(g.game_audio.mutes_internal_speaker());
+        }
+        assert!(!mgr.bt_opus_allowed_flag.load(Ordering::Relaxed));
     }
 }

@@ -2,6 +2,16 @@
 
 All notable changes to **DualSense Bridge** are tracked here.
 
+## [0.2.7] - 2027-01-01
+
+### Fixed
+- **Bluetooth Game Speaker Volume, Mute & Output Path Passthrough (*Horizon Zero Dawn Remastered* / `libScePad`)**:
+  - Tracked per-game HID `0x02` audio state (`speaker_volume`, `headphone_volume`, `AudioOutputPath`, `SpeakerMute`, `HeadphoneMute`, `AudioOff`) in `GameAudioState` and added `BtProtocolState::build_bt_volume_regs_0x31` so periodic/silent-amp volume syncs preserve exact game-set speaker gain and mute flags instead of overwriting `c[5]` back to `0x64` (100%) and unmuting the speaker.
+  - Enforced hardware `SpeakerMute` on `AllowAudioControl` (`output_path = 0/1` Headphones-only) and gated Bluetooth Opus (`0x93`/`0xD3`) encoding/streaming via `bt_opus_allowed_flag` so muted/zero-volume controller speakers transmit zero Opus frames and stay completely silent.
+  - Preserved `game_audio` across Bluetooth reconnects while the virtual USB pad stays attached, resetting cleanly on audio stream close (`SET_INTERFACE(1, 0)`) or detach.
+- **Bluetooth `0x39` Speaker Opus Jitter Cushion**:
+  - Kept a 1-frame (10.67 ms) Opus jitter cushion in `double_mode` (`0x39`) instead of draining to 0 frames after startup, preventing periodic 21.33 ms `0x32` audio holes across Windows' 10 ms vs 10.67 ms USB URB beat.
+
 ## [0.2.6] - 2026-12-30
 
 ### Fixed

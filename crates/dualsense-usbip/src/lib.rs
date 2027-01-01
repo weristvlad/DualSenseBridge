@@ -784,4 +784,48 @@ mod tests {
         assert_eq!(out_bat_lo[42], 0);
         assert_eq!((out_bat_lo[45], out_bat_lo[46], out_bat_lo[47]), (255, 30, 30));
     }
+
+    #[test]
+    fn test_build_bt_volume_regs_0x31_and_audio_control_mute_guard() {
+        let mut proto = BtProtocolState::new();
+
+        // Exact registers clamped to hardware ceilings + all mute flags + valid CRC
+        let pkt = proto.build_bt_volume_regs_0x31(0x7F, 0x99, true, true, true, true, true);
+        assert_eq!(pkt[0], 0x31);
+        assert_eq!(pkt[3], 0x30); // AllowHeadphoneVolume | AllowSpeakerVolume
+        assert_eq!(pkt[4], 0x02); // AllowAudioMute
+        assert_eq!(pkt[7], 0x7F); // c[4] headphone volume clamped to 0x7F
+        assert_eq!(pkt[8], 0x64); // c[5] speaker volume clamped to 0x64
+        assert_eq!(pkt[12], 0x08 | 0x10 | 0x20 | 0x40); // AudioOff | MicMute | SpeakerMute | HeadphoneMute
+        assert!(verify_crc(SEED_BT_OUTPUT, &pkt));
+
+        // include_volume=false leaves volume flags/bytes zero while applying exact mute bits
+        let pkt_novol = proto.build_bt_volume_regs_0x31(0x42, 0x55, true, false, false, false, false);
+        assert_eq!(pkt_novol[3], 0x00);
+        assert_eq!(pkt_novol[4], 0x02);
+        assert_eq!(pkt_novol[7], 0x00);
+        assert_eq!(pkt_novol[8], 0x00);
+        assert_eq!(pkt_novol[12], 0x20); // SpeakerMute only
+        assert!(verify_crc(SEED_BT_OUTPUT, &pkt_novol));
+
+        // AllowAudioControl (c[0] & 0x80) with force_mute_speaker must enforce SpeakerMute (c[9] |= 0x20)
+        let mut ac_pkt = [0u8; 64];
+        ac_pkt[0] = 0x02;
+        ac_pkt[1] = 0x80; // AllowAudioControl
+        ac_pkt[8] = 0x00; // output_path = HeadphonesStereo (0)
+        let patched = patch_usb_output_0x02_ext(
+            &ac_pkt,
+            &BridgeAudioOptions::default(),
+            80,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(patched[2] & 0x02, 0x02, "AllowAudioMute must be set");
+        assert_eq!(patched[10] & 0x20, 0x20, "SpeakerMute must be enforced when AllowAudioControl touches audio");
+        assert_eq!(patched[8] & 0x08, 0x08, "NoiseCancelEnable preserved");
+    }
 }

@@ -1199,6 +1199,37 @@ impl BtProtocolState {
         mute_headphones: bool,
         include_volume: bool,
     ) -> [u8; 78] {
+        let v = spk_vol_0_100.min(100) as u16;
+        let hp_reg = ((v * 127) / 100) as u8;
+        let spk_reg = if v == 0 {
+            0
+        } else {
+            (61 + ((v * 39) / 100)) as u8
+        };
+        self.build_bt_volume_regs_0x31(
+            spk_reg,
+            hp_reg,
+            mute_speaker,
+            mic_muted,
+            mute_headphones,
+            false,
+            include_volume,
+        )
+    }
+
+    /// Builds a `0x31` audio volume + mute packet using exact DualSense hardware register values:
+    /// `spk_reg` (`0..=0x64`), `hp_reg` (`0..=0x7F`), plus `SpeakerMute`/`HeadphoneMute`/`MicMute`/`AudioOff`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_bt_volume_regs_0x31(
+        &mut self,
+        spk_reg: u8,
+        hp_reg: u8,
+        mute_speaker: bool,
+        mic_muted: bool,
+        mute_headphones: bool,
+        audio_off: bool,
+        include_volume: bool,
+    ) -> [u8; 78] {
         let mut pkt = [0u8; 78];
         pkt[0] = 0x31;
         pkt[1] = self.next_seq() << 4;
@@ -1206,18 +1237,14 @@ impl BtProtocolState {
         let c = &mut pkt[3..50];
         if include_volume {
             c[0] = 0x10 | 0x20; // AllowHeadphoneVolume | AllowSpeakerVolume
-            let v = spk_vol_0_100.min(100) as u16;
-            c[4] = ((v * 127) / 100) as u8;
-            c[5] = if v == 0 {
-                0
-            } else {
-                (61 + ((v * 39) / 100)) as u8
-            };
+            c[4] = hp_reg.min(0x7F);
+            c[5] = spk_reg.min(0x64);
         }
         c[1] = 0x02; // AllowAudioMute
-        let audio_mute_bits =
-            (if mute_speaker { 0x20 } else { 0x00 }) | (if mute_headphones { 0x40 } else { 0x00 });
-        c[9] = audio_mute_bits | (if mic_muted { 0x10 } else { 0x00 });
+        c[9] = (if audio_off { 0x08 } else { 0x00 })
+            | (if mic_muted { 0x10 } else { 0x00 })
+            | (if mute_speaker { 0x20 } else { 0x00 })
+            | (if mute_headphones { 0x40 } else { 0x00 });
         fill_crc(SEED_BT_OUTPUT, &mut pkt);
         pkt
     }
@@ -1307,7 +1334,7 @@ pub fn patch_usb_output_0x02_ext(
     let copy_len = usb_0x02.len().min(64);
     out[..copy_len].copy_from_slice(&usb_0x02[..copy_len]);
     let c = &mut out[1..48];
-    let orig_touched_audio = (c[1] & 0x02) != 0 || (c[0] & 0x20) != 0;
+    let orig_touched_audio = (c[1] & 0x02) != 0 || (c[0] & 0x20) != 0 || (c[0] & 0x80) != 0;
 
     // Protect live 3 kHz VCM HD haptics from classic-rumble takeover (`UseRumbleNotHaptics`):
     // - While real Ch 3/4 haptics energy is flowing, NEVER let a classic rumble poll mute VCM audio!
